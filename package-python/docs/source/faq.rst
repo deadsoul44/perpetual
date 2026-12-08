@@ -30,13 +30,13 @@ What languages are supported?
 -----------------------------
 
 * **Python**: `perpetual on PyPI <https://pypi.org/project/perpetual/>`_ (:doc:`Python API Reference <api>`)
-* **R**: `perpetual R package <https://perpetual-ml.github.io/perpetual/r/>`_
+* **R**: `perpetual R package <https://deadsoul44.github.io/perpetual/r/>`_
 * **Rust**: `perpetual crate on crates.io <https://crates.io/crates/perpetual>`_ (`docs.rs <https://docs.rs/perpetual>`_)
 
 How can I get help, report issues, or contact the maintainer?
 -------------------------------------------------------------
 
-* **GitHub Issues & Discussions**: `perpetual-ml/perpetual <https://github.com/perpetual-ml/perpetual/issues>`_
+* **GitHub Issues & Discussions**: `deadsoul44/perpetual <https://github.com/deadsoul44/perpetual/issues>`_
 * **Discord**: `Join the Perpetual ML Discord <https://discord.gg/c23eezw379>`_
 * **LinkedIn**: `Perpetual ML on LinkedIn <https://www.linkedin.com/company/perpetual-ml/>`_
 * **Email**: `mutlusims3k@gmail.com <mailto:mutlusims3k@gmail.com>`_

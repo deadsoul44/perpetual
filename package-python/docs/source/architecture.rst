@@ -90,7 +90,7 @@ In classical backtracking line search, the algorithm starts with a large step si
 
       c = \frac{1}{r} - \text{truncated series sum}
 
-See `src/booster/core.rs <https://github.com/perpetual-ml/perpetual/blob/main/src/booster/core.rs>`_ and `src/tree/core.rs <https://github.com/perpetual-ml/perpetual/blob/main/src/tree/core.rs>`_ for the implementation details.
+See `src/booster/core.rs <https://github.com/deadsoul44/perpetual/blob/main/src/booster/core.rs>`_ and `src/tree/core.rs <https://github.com/deadsoul44/perpetual/blob/main/src/tree/core.rs>`_ for the implementation details.
 
 Generalization Control
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -126,7 +126,7 @@ Using the parent loss and the post-split training and validation losses, Perpetu
 
    Left: Accepted node split (:math:`\text{generalization} > 1.0`), where both training and validation losses decrease. Right: Rejected node split (:math:`\text{generalization} < 1.0`), where validation loss increases after splitting.
 
-See `src/splitter.rs <https://github.com/perpetual-ml/perpetual/blob/main/src/splitter.rs>`_ for the detailed split evaluation implementation.
+See `src/splitter.rs <https://github.com/deadsoul44/perpetual/blob/main/src/splitter.rs>`_ for the detailed split evaluation implementation.
 
 How Step Size and Generalization Control Work Together
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

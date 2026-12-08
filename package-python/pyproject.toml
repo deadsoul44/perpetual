@@ -34,10 +34,10 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://perpetual-ml.github.io/perpetual"
-Documentation = "https://perpetual-ml.github.io/perpetual"
-Repository = "https://github.com/perpetual-ml/perpetual"
-Issues = "https://github.com/perpetual-ml/perpetual/issues"
+Homepage = "https://deadsoul44.github.io/perpetual"
+Documentation = "https://deadsoul44.github.io/perpetual"
+Repository = "https://github.com/deadsoul44/perpetual"
+Issues = "https://github.com/deadsoul44/perpetual/issues"
 
 [project.optional-dependencies]
 dev = ["pandas", "polars", "pyarrow", "maturin", "pytest", "seaborn", "scikit-learn", "mkdocs-material", "mkdocstrings[python]", "mkdocs-autorefs", "ruff", "xgboost", "onnxmltools", "onnx", "onnxruntime; python_version < '3.14'", "nbsphinx"]

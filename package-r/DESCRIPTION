@@ -8,7 +8,7 @@ Authors@R: c(
     person("Pieter", "Pel", email = "pelpieter@gmail.com", role = "aut")
   )
 Description: A self-generalizing gradient boosting machine that doesn't need hyperparameter optimization.
-URL: https://perpetual-ml.github.io/perpetual/r/
+URL: https://deadsoul44.github.io/perpetual/r/
 License: Apache License (== 2.0)
 Suggests: 
     jsonlite,

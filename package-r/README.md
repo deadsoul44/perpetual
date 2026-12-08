@@ -2,7 +2,7 @@
 # Perpetual
 
 <p align="center">
-  <img  height="120" src="https://github.com/perpetual-ml/perpetual/raw/main/resources/perp_logo.png" alt="Perpetual Logo">
+  <img  height="120" src="https://github.com/deadsoul44/perpetual/raw/main/resources/perp_logo.png" alt="Perpetual Logo">
 </p>
 
 <div align="center">
@@ -10,7 +10,7 @@
 <a href="https://pypi.org/project/perpetual" target="_blank"><img src="https://img.shields.io/pypi/pyversions/perpetual.svg?logo=python&logoColor=white" alt="Python Versions"></a>
 <a href="https://pypi.org/project/perpetual" target="_blank"><img src="https://img.shields.io/pypi/v/perpetual.svg?logo=pypi&logoColor=white" alt="PyPI Version"></a>
 <a href="https://crates.io/crates/perpetual" target="_blank"><img src="https://img.shields.io/crates/v/perpetual?logo=rust&logoColor=white" alt="Crates.io Version"></a>
-<a href="https://perpetual-ml.r-universe.dev/perpetual" target="_blank"><img src="https://img.shields.io/badge/dynamic/json?url=https://perpetual-ml.r-universe.dev/api/packages/perpetual&query=$.Version&label=r-universe&logo=R&logoColor=white&color=brightgreen" alt="R-Universe status"></a>
+<a href="https://deadsoul44.r-universe.dev/perpetual" target="_blank"><img src="https://img.shields.io/badge/dynamic/json?url=https://deadsoul44.r-universe.dev/api/packages/perpetual&query=$.Version&label=r-universe&logo=R&logoColor=white&color=brightgreen" alt="R-Universe status"></a>
 <a href="https://discord.gg/AyUK7rr6wy" target="_blank"><img src="https://img.shields.io/badge/join-discord-blue?logo=discord" alt="Static Badge"></a>
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/perpetual)
 
@@ -24,9 +24,9 @@ Perpetual is built in Rust and provides high-performance bindings for Python and
 
 | Language   | Installation                    | Documentation                                                                         | Repository                                                      |
 | :--------- | :------------------------------ | :------------------------------------------------------------------------------------ | :-------------------------------------------------------------- |
-| **Python** | `pip install perpetual`         | <a href="https://perpetual-ml.github.io/perpetual" target="_blank">Python API</a>     | <a href="https://github.com/perpetual-ml/perpetual/tree/main/package-python" target="_blank">`package-python`</a> |
-| **Rust**   | `cargo add perpetual`           | <a href="https://docs.rs/perpetual" target="_blank">docs.rs</a>                       | <a href="https://github.com/perpetual-ml/perpetual/tree/main/src" target="_blank">`src`</a>                       |
-| **R**      | `install.packages("perpetual")` | <a href="https://perpetual-ml.github.io/perpetual/r" target="_blank">pkgdown Site</a> | <a href="https://github.com/perpetual-ml/perpetual/tree/main/package-r" target="_blank">`package-r`</a>           |
+| **Python** | `pip install perpetual`         | <a href="https://deadsoul44.github.io/perpetual" target="_blank">Python API</a>     | <a href="https://github.com/deadsoul44/perpetual/tree/main/package-python" target="_blank">`package-python`</a> |
+| **Rust**   | `cargo add perpetual`           | <a href="https://docs.rs/perpetual" target="_blank">docs.rs</a>                       | <a href="https://github.com/deadsoul44/perpetual/tree/main/src" target="_blank">`src`</a>                       |
+| **R**      | `install.packages("perpetual")` | <a href="https://deadsoul44.github.io/perpetual/r" target="_blank">pkgdown Site</a> | <a href="https://github.com/deadsoul44/perpetual/tree/main/package-r" target="_blank">`package-r`</a>           |
 
 ## Usage
 
@@ -43,9 +43,9 @@ model.fit(X, y)
 
 Comprehensive documentation for all supported languages is available:
 
-- **Python**: <a href="https://perpetual-ml.github.io/perpetual" target="_blank">API Reference & Guides</a>
+- **Python**: <a href="https://deadsoul44.github.io/perpetual" target="_blank">API Reference & Guides</a>
 - **Rust**: <a href="https://docs.rs/perpetual" target="_blank">docs.rs/perpetual</a>
-- **R**: <a href="https://perpetual-ml.github.io/perpetual/r" target="_blank">pkgdown Documentation</a>
+- **R**: <a href="https://deadsoul44.github.io/perpetual/r" target="_blank">pkgdown Documentation</a>
 
 ## Benchmark
 
@@ -67,7 +67,7 @@ The following table summarizes the results for the <a href="https://scikit-learn
 | :--------------- | :-------------------- | :----------------- | :---------------- | :----------------- | :---------------- |
 | 0.9              | 100                   | 0.091              | 0.084             | 72x                | 78x               |
 
-The results can be reproduced using the scripts in the <a href="https://github.com/perpetual-ml/perpetual/tree/main/package-python/examples" target="_blank">examples</a> folder.
+The results can be reproduced using the scripts in the <a href="https://github.com/deadsoul44/perpetual/tree/main/package-python/examples" target="_blank">examples</a> folder.
 
 ### PerpetualBooster vs. AutoGluon
 
@@ -115,8 +115,8 @@ The results can be reproduced using the <a href="https://github.com/deadsoul44/a
 
 ## Contribution
 
-Contributions are welcome. Check <a href="https://github.com/perpetual-ml/perpetual/blob/main/CONTRIBUTING.md" target="_blank">CONTRIBUTING.md</a> for the guideline.
+Contributions are welcome. Check <a href="https://github.com/deadsoul44/perpetual/blob/main/CONTRIBUTING.md" target="_blank">CONTRIBUTING.md</a> for the guideline.
 
 ## Paper
 
-PerpetualBooster prevents overfitting with a generalization algorithm. The paper is work-in-progress to explain how the algorithm works. Check our <a href="https://perpetual-ml.github.io/perpetual/architecture.html#how-perpetual-works" target="_blank">documentation</a> for a high level introduction to the algorithm.
+PerpetualBooster prevents overfitting with a generalization algorithm. The paper is work-in-progress to explain how the algorithm works. Check our <a href="https://deadsoul44.github.io/perpetual/architecture.html#how-perpetual-works" target="_blank">documentation</a> for a high level introduction to the algorithm.

@@ -86,4 +86,4 @@ You can then run inference using any ONNX-compatible runtime:
 Example
 -------
 
-For a complete working example demonstrating all these features, see `model_io_export.py <https://github.com/perpetual-ml/perpetual/blob/main/package-python/examples/model_io_export.py>`_.
+For a complete working example demonstrating all these features, see `model_io_export.py <https://github.com/deadsoul44/perpetual/blob/main/package-python/examples/model_io_export.py>`_.

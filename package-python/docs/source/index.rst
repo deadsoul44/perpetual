@@ -17,9 +17,9 @@ Quick Links
 -----------
 
 * **Python Package**: `PyPI (perpetual) <https://pypi.org/project/perpetual/>`_ | :doc:`Installation <installation>` | :doc:`Quickstart <quickstart>` | :doc:`Python API Reference <api>`
-* **R Package**: `R Documentation (pkgdown) <https://perpetual-ml.github.io/perpetual/r/>`_ | `R Source (package-r) <https://github.com/perpetual-ml/perpetual/tree/main/package-r>`_
+* **R Package**: `R Documentation (pkgdown) <https://deadsoul44.github.io/perpetual/r/>`_ | `R Source (package-r) <https://github.com/deadsoul44/perpetual/tree/main/package-r>`_
 * **Rust Crate**: `crates.io (perpetual) <https://crates.io/crates/perpetual>`_ | `Rust API Docs (docs.rs) <https://docs.rs/perpetual>`_
-* **Source & Community**: `GitHub Repository <https://github.com/perpetual-ml/perpetual>`_ | `Discord Community <https://discord.gg/c23eezw379>`_ | `LinkedIn <https://www.linkedin.com/company/perpetual-ml/>`_ | Contact: `mutlusims3k@gmail.com <mailto:mutlusims3k@gmail.com>`_
+* **Source & Community**: `GitHub Repository <https://github.com/deadsoul44/perpetual>`_ | `Discord Community <https://discord.gg/c23eezw379>`_ | `LinkedIn <https://www.linkedin.com/company/perpetual-ml/>`_ | Contact: `mutlusims3k@gmail.com <mailto:mutlusims3k@gmail.com>`_
 
 Key Capabilities
 ----------------
@@ -40,7 +40,7 @@ Benchmark Highlights
 AutoML Benchmark (104 Classification Datasets)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Tested on the top 104 classification datasets from the `OpenML AutoML Benchmark <https://openml.github.io/automlbenchmark/>`_ (`AutoML benchmark script <https://github.com/perpetual-ml/perpetual/blob/main/package-python/examples/automlbenchmark.py>`_), ``PerpetualBooster`` trains **3.1x faster** on average than ``AutoGluon`` (`best_quality` preset, single 5-fold model) at identical ROC AUC:
+Tested on the top 104 classification datasets from the `OpenML AutoML Benchmark <https://openml.github.io/automlbenchmark/>`_ (`AutoML benchmark script <https://github.com/deadsoul44/perpetual/blob/main/package-python/examples/automlbenchmark.py>`_), ``PerpetualBooster`` trains **3.1x faster** on average than ``AutoGluon`` (`best_quality` preset, single 5-fold model) at identical ROC AUC:
 
 .. list-table::
    :header-rows: 1
@@ -133,7 +133,7 @@ API Reference & Indices
 -----------------------
 
 * :doc:`Python API Reference <api>`
-* `R Package Documentation <https://perpetual-ml.github.io/perpetual/r/>`_
+* `R Package Documentation <https://deadsoul44.github.io/perpetual/r/>`_
 * `Rust Crate Documentation (docs.rs) <https://docs.rs/perpetual>`_
 * :ref:`genindex`
 * :ref:`modindex`

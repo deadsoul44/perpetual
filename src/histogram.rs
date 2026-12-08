@@ -1247,7 +1247,7 @@ mod tests {
         );
     }
 
-    // Regression tests for https://github.com/perpetual-ml/perpetual/issues/34:
+    // Regression tests for https://github.com/deadsoul44/perpetual/issues/34:
     // invalid node indices must panic instead of causing undefined behavior.
 
     #[test]

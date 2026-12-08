@@ -52,7 +52,7 @@ In backtracking line search, the algorithm starts with a very large step size an
 
       c = \frac{1}{r} - \text{truncated series sum}
 
-You can inspect `src/booster/core.rs <https://github.com/perpetual-ml/perpetual/blob/main/src/booster/core.rs>`_ and `src/tree/core.rs <https://github.com/perpetual-ml/perpetual/blob/main/src/tree/core.rs>`_ to review the implementation.
+You can inspect `src/booster/core.rs <https://github.com/deadsoul44/perpetual/blob/main/src/booster/core.rs>`_ and `src/tree/core.rs <https://github.com/deadsoul44/perpetual/blob/main/src/tree/core.rs>`_ to review the implementation.
 
 Generalization Control
 ----------------------
@@ -87,7 +87,7 @@ We allow the node to split if ``generalization`` is greater than or equal to ``1
 
    Left: Accepted split where both training loss (4.3 → 3.3) and validation loss (4.3 → 3.5) decrease (:math:`\text{generalization} \geq 1.0`). Right: Rejected split where training loss decreases (4.3 → 3.3) but validation loss increases (4.3 → 4.8) (:math:`\text{generalization} < 1.0`).
 
-See `src/splitter.rs <https://github.com/perpetual-ml/perpetual/blob/main/src/splitter.rs>`_ for the detailed split evaluation implementation.
+See `src/splitter.rs <https://github.com/deadsoul44/perpetual/blob/main/src/splitter.rs>`_ for the detailed split evaluation implementation.
 
 Conclusion
 ----------
