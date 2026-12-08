@@ -40,7 +40,7 @@ Benchmark Highlights
 AutoML Benchmark (104 Classification Datasets)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Tested on the top 104 classification datasets from the `OpenML AutoML Benchmark <https://openml.github.io/automlbenchmark/>`_ (`AutoML benchmark script <https://github.com/deadsoul44/perpetual/blob/main/package-python/examples/automlbenchmark.py>`_), ``PerpetualBooster`` trains **3.1x faster** on average than ``AutoGluon`` (`best_quality` preset, single 5-fold model) at identical ROC AUC:
+Tested on the top 104 classification datasets from the `OpenML AutoML Benchmark <https://openml.github.io/automlbenchmark/>`_ (`automlbenchmark fork <https://github.com/deadsoul44/automlbenchmark>`_), ``PerpetualBooster`` trains **3.1x faster** on average than ``AutoGluon`` (`best_quality` preset, single 5-fold model) at identical ROC AUC:
 
 .. list-table::
    :header-rows: 1
