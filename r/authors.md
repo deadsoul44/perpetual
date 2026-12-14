@@ -11,12 +11,12 @@
 ## Citation
 
 Simsek M, Korkmaz S, Pel P (2026). *perpetual: PerpetualBooster*. R
-package version 2.6.1, <https://deadsoul44.github.io/perpetual/r/>.
+package version 2.6.2, <https://deadsoul44.github.io/perpetual/r/>.
 
     @Manual{,
       title = {perpetual: PerpetualBooster},
       author = {Mutlu Simsek and Serkan Korkmaz and Pieter Pel},
       year = {2026},
-      note = {R package version 2.6.1},
+      note = {R package version 2.6.2},
       url = {https://deadsoul44.github.io/perpetual/r/},
     }
