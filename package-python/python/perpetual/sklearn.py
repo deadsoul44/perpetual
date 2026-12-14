@@ -9,11 +9,23 @@ import warnings
 from types import FunctionType
 from typing import Any, Dict, Optional, Tuple, Union
 
-from sklearn.base import ClassifierMixin, RegressorMixin
-from sklearn.metrics import accuracy_score, r2_score
 from typing_extensions import Self
 
 from perpetual.booster import PerpetualBooster
+
+try:
+    from sklearn.base import ClassifierMixin, RegressorMixin
+    from sklearn.metrics import accuracy_score, r2_score
+except ImportError:  # scikit-learn is an optional dependency
+    ClassifierMixin = RegressorMixin = object
+
+    def accuracy_score(*args, **kwargs):  # type: ignore[misc]
+        """Fail with an actionable message, `score` needs scikit-learn."""
+        raise ImportError(
+            "scikit-learn is required for `score`, install it with `pip install scikit-learn`."
+        )
+
+    r2_score = accuracy_score
 
 
 class PerpetualClassifier(PerpetualBooster, ClassifierMixin):

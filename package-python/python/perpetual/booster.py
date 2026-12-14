@@ -21,6 +21,7 @@ from perpetual.serialize import BaseSerializer, ObjectSerializer
 from perpetual.types import BoosterType, MultiOutputBoosterType
 from perpetual.utils import (
     CONTRIBUTION_METHODS,
+    _squeeze_single_column,
     convert_input_array,
     convert_input_frame,
     convert_input_frame_columnar,
@@ -341,8 +342,21 @@ class PerpetualBooster:
 
         # Check if input is a Polars DataFrame for zero-copy columnar path
         is_polars = type_df(X) == "polars_df"
+        continuing = self._is_fitted and self.reset is False
 
-        if is_polars:
+        if continuing:
+            if is_polars:
+                features_, columns, masks, rows, cols = transform_input_frame_columnar(
+                    X, self.cat_mapping
+                )
+            else:
+                features_, flat_data, rows, cols = transform_input_frame(
+                    X, self.cat_mapping
+                )
+            self._validate_features(features_)
+            categorical_features_ = self.categorical_features
+            cat_mapping = self.cat_mapping
+        elif is_polars:
             # Use columnar path for Polars DataFrames (true zero-copy)
             (
                 features_,
@@ -373,12 +387,14 @@ class PerpetualBooster:
         if isinstance(is_classification, str):
             is_classification = is_classification == "classifier"
 
-        y_, classes_ = convert_input_array(
-            y, self.objective, is_target=True, is_classification=is_classification
-        )
-
-        self.classes_ = np.array(classes_)
-        self._is_fitted = True
+        if continuing and len(self.classes_) >= 2:
+            y_ = self._encode_target_for_fitted(y)
+            classes_ = self.classes_
+        else:
+            y_, classes_ = convert_input_array(
+                y, self.objective, is_target=True, is_classification=is_classification
+            )
+            self.classes_ = np.array(classes_)
 
         if sample_weight is None:
             sample_weight_ = None
@@ -400,90 +416,97 @@ class PerpetualBooster:
                     f"Sum of group sizes ({np.sum(group_)}) does not match number of samples ({len(y_)})."
                 )
 
-        # Convert the monotone constraints into the form needed
-        # by the rust code.
-        crate_mc = self._standardize_monotonicity_map(X)
-        crate_tmf = self._standardize_terminate_missing_features(X)
+        if not continuing:
+            # Convert the monotone constraints into the form needed
+            # by the rust code.
+            crate_mc = self._standardize_monotonicity_map(X)
+            crate_tmf = self._standardize_terminate_missing_features(X)
 
-        if (len(classes_) <= 2) or (
-            len(classes_) > 1 and self.objective == "SquaredLoss"
-        ):
-            booster = CratePerpetualBooster(
-                objective="Custom"
-                if isinstance(self.objective, str)
-                and self.objective.startswith("Custom")
-                else (
-                    self.objective if not isinstance(self.objective, tuple) else None
-                ),
-                budget=self.budget,
-                max_bin=self.max_bin,
-                num_threads=self.num_threads,
-                monotone_constraints=crate_mc,
-                force_children_to_bound_parent=self.force_children_to_bound_parent,
-                missing=self.missing,
-                allow_missing_splits=self.allow_missing_splits,
-                create_missing_branch=self.create_missing_branch,
-                terminate_missing_features=crate_tmf,
-                missing_node_treatment=self.missing_node_treatment,
-                log_iterations=self.log_iterations,
-                objective_parameter=self.objective_parameter,
-                reset=self.reset,
-                categorical_features=categorical_features_,
-                timeout=self.timeout,
-                iteration_limit=self.iteration_limit,
-                memory_limit=self.memory_limit,
-                stopping_rounds=self.stopping_rounds,
-                interaction_constraints=self.interaction_constraints,
-                loss=self.loss,
-                grad=self.grad,
-                init=self.init,
-                save_node_stats=self.save_node_stats,
+            if (len(classes_) <= 2) or (
+                len(classes_) > 1 and self.objective == "SquaredLoss"
+            ):
+                booster = CratePerpetualBooster(
+                    objective="Custom"
+                    if isinstance(self.objective, str)
+                    and self.objective.startswith("Custom")
+                    else (
+                        self.objective
+                        if not isinstance(self.objective, tuple)
+                        else None
+                    ),
+                    budget=self.budget,
+                    max_bin=self.max_bin,
+                    num_threads=self.num_threads,
+                    monotone_constraints=crate_mc,
+                    force_children_to_bound_parent=self.force_children_to_bound_parent,
+                    missing=self.missing,
+                    allow_missing_splits=self.allow_missing_splits,
+                    create_missing_branch=self.create_missing_branch,
+                    terminate_missing_features=crate_tmf,
+                    missing_node_treatment=self.missing_node_treatment,
+                    log_iterations=self.log_iterations,
+                    seed=self.seed,
+                    objective_parameter=self.objective_parameter,
+                    reset=self.reset,
+                    categorical_features=categorical_features_,
+                    timeout=self.timeout,
+                    iteration_limit=self.iteration_limit,
+                    memory_limit=self.memory_limit,
+                    stopping_rounds=self.stopping_rounds,
+                    interaction_constraints=self.interaction_constraints,
+                    loss=self.loss,
+                    grad=self.grad,
+                    init=self.init,
+                    save_node_stats=self.save_node_stats,
+                )
+                self.booster = cast(BoosterType, booster)
+            else:
+                booster = CrateMultiOutputBooster(
+                    n_boosters=len(classes_),
+                    objective="Custom"
+                    if isinstance(self.objective, str)
+                    and self.objective.startswith("Custom")
+                    else (
+                        self.objective
+                        if not isinstance(self.objective, tuple)
+                        else None
+                    ),
+                    budget=self.budget,
+                    max_bin=self.max_bin,
+                    num_threads=self.num_threads,
+                    monotone_constraints=crate_mc,
+                    force_children_to_bound_parent=self.force_children_to_bound_parent,
+                    missing=self.missing,
+                    allow_missing_splits=self.allow_missing_splits,
+                    create_missing_branch=self.create_missing_branch,
+                    terminate_missing_features=crate_tmf,
+                    missing_node_treatment=self.missing_node_treatment,
+                    log_iterations=self.log_iterations,
+                    seed=self.seed,
+                    objective_parameter=self.objective_parameter,
+                    reset=self.reset,
+                    categorical_features=categorical_features_,
+                    timeout=self.timeout,
+                    iteration_limit=self.iteration_limit,
+                    memory_limit=self.memory_limit,
+                    stopping_rounds=self.stopping_rounds,
+                    interaction_constraints=self.interaction_constraints,
+                    loss=self.loss,
+                    grad=self.grad,
+                    init=self.init,
+                    save_node_stats=self.save_node_stats,
+                )
+                self.booster = cast(MultiOutputBoosterType, booster)
+
+            self._set_metadata_attributes("n_features_", self.n_features_)
+            self._set_metadata_attributes("cat_mapping", self.cat_mapping)
+            self._set_metadata_attributes("feature_names_in_", self.feature_names_in_)
+            self._set_metadata_attributes(
+                "feature_importance_method", self.feature_importance_method
             )
-            self.booster = cast(BoosterType, booster)
-        else:
-            booster = CrateMultiOutputBooster(
-                n_boosters=len(classes_),
-                objective="Custom"
-                if isinstance(self.objective, str)
-                and self.objective.startswith("Custom")
-                else (
-                    self.objective if not isinstance(self.objective, tuple) else None
-                ),
-                budget=self.budget,
-                max_bin=self.max_bin,
-                num_threads=self.num_threads,
-                monotone_constraints=crate_mc,
-                force_children_to_bound_parent=self.force_children_to_bound_parent,
-                missing=self.missing,
-                allow_missing_splits=self.allow_missing_splits,
-                create_missing_branch=self.create_missing_branch,
-                terminate_missing_features=crate_tmf,
-                missing_node_treatment=self.missing_node_treatment,
-                log_iterations=self.log_iterations,
-                objective_parameter=self.objective_parameter,
-                reset=self.reset,
-                categorical_features=categorical_features_,
-                timeout=self.timeout,
-                iteration_limit=self.iteration_limit,
-                memory_limit=self.memory_limit,
-                stopping_rounds=self.stopping_rounds,
-                interaction_constraints=self.interaction_constraints,
-                loss=self.loss,
-                grad=self.grad,
-                init=self.init,
-                save_node_stats=self.save_node_stats,
-            )
-            self.booster = cast(MultiOutputBoosterType, booster)
+            self._set_metadata_attributes("classes_", self.classes_)
 
-        self._set_metadata_attributes("n_features_", self.n_features_)
-        self._set_metadata_attributes("cat_mapping", self.cat_mapping)
-        self._set_metadata_attributes("feature_names_in_", self.feature_names_in_)
-        self._set_metadata_attributes(
-            "feature_importance_method", self.feature_importance_method
-        )
-        self._set_metadata_attributes("classes_", self.classes_)
-
-        self.categorical_features = categorical_features_
+            self.categorical_features = categorical_features_
 
         if is_polars:
             # Use columnar fit for Polars (zero-copy)
@@ -534,9 +557,13 @@ class PerpetualBooster:
             Returns self.
         """
 
-        _, flat_data, rows, cols = transform_input_frame(X, self.cat_mapping)
+        if not self.is_fitted:
+            raise ValueError("PerpetualBooster is not fitted yet")
 
-        y_, _ = convert_input_array(y, self.objective)
+        features_, flat_data, rows, cols = transform_input_frame(X, self.cat_mapping)
+        self._validate_features(features_)
+
+        y_ = self._encode_target_for_fitted(y)
 
         if sample_weight is None:
             sample_weight_ = None
@@ -587,12 +614,16 @@ class PerpetualBooster:
             Returns self.
         """
 
+        if not self.is_fitted:
+            raise ValueError("PerpetualBooster is not fitted yet")
+
         is_polars = type_df(X_cal) == "polars_df"
         if is_polars:
             features_cal, cols_cal, masks_cal, rows_cal, _ = (
                 transform_input_frame_columnar(X_cal, self.cat_mapping)
             )
-            y_cal_, _ = convert_input_array(y_cal, self.objective)
+            self._validate_features(features_cal)
+            y_cal_ = self._encode_target_for_fitted(y_cal)
 
             self.booster.calibrate_columnar(
                 method=method,
@@ -603,10 +634,11 @@ class PerpetualBooster:
                 alpha=np.atleast_1d(np.array(alpha, dtype=np.float64)),
             )
         else:
-            _, flat_data_cal, rows_cal, cols_cal = transform_input_frame(
+            features_cal, flat_data_cal, rows_cal, cols_cal = transform_input_frame(
                 X_cal, self.cat_mapping
             )
-            y_cal_, _ = convert_input_array(y_cal, self.objective)
+            self._validate_features(features_cal)
+            y_cal_ = self._encode_target_for_fitted(y_cal)
 
             alpha_arr = np.atleast_1d(np.array(alpha, dtype=np.float64))
 
@@ -657,12 +689,16 @@ class PerpetualBooster:
             Returns self.
         """
 
-        is_polars = type_df(X_cal) == "polars_df"
+        if not self.is_fitted:
+            raise ValueError("PerpetualBooster is not fitted yet")
+
+        is_polars = type_df(X) == "polars_df" and type_df(X_cal) == "polars_df"
         if is_polars:
             features, cols, masks, rows, _ = transform_input_frame_columnar(
                 X, self.cat_mapping
             )
-            y_, _ = convert_input_array(y, self.objective)
+            self._validate_features(features)
+            y_ = self._encode_target_for_fitted(y)
 
             if sample_weight is None:
                 sample_weight_ = None
@@ -677,7 +713,8 @@ class PerpetualBooster:
             features_cal, cols_cal, masks_cal, rows_cal, _ = (
                 transform_input_frame_columnar(X_cal, self.cat_mapping)
             )
-            y_cal_, _ = convert_input_array(y_cal, self.objective)
+            self._validate_features(features_cal)
+            y_cal_ = self._encode_target_for_fitted(y_cal)
 
             self.booster.calibrate_conformal_columnar(
                 columns=cols,
@@ -693,8 +730,9 @@ class PerpetualBooster:
                 alpha=np.atleast_1d(np.array(alpha, dtype=np.float64)),
             )
         else:
-            _, flat_data, rows, cols = transform_input_frame(X, self.cat_mapping)
-            y_, _ = convert_input_array(y, self.objective)
+            features, flat_data, rows, cols = transform_input_frame(X, self.cat_mapping)
+            self._validate_features(features)
+            y_ = self._encode_target_for_fitted(y)
 
             if sample_weight is None:
                 sample_weight_ = None
@@ -706,10 +744,11 @@ class PerpetualBooster:
             else:
                 group_, _ = convert_input_array(group, self.objective, is_int=True)
 
-            _, flat_data_cal, rows_cal, cols_cal = transform_input_frame(
+            features_cal, flat_data_cal, rows_cal, cols_cal = transform_input_frame(
                 X_cal, self.cat_mapping
             )
-            y_cal_, _ = convert_input_array(y_cal, self.objective)
+            self._validate_features(features_cal)
+            y_cal_ = self._encode_target_for_fitted(y_cal)
 
             self.booster.calibrate_conformal(
                 flat_data=flat_data,
@@ -727,13 +766,61 @@ class PerpetualBooster:
 
         return self
 
+    def _encode_target_for_fitted(self, y) -> np.ndarray:
+        y_sq = _squeeze_single_column(y)
+        if type_df(y_sq) in ("pandas_df", "polars_df") or (
+            hasattr(y_sq, "ndim") and y_sq.ndim == 2
+        ):
+            y_, _ = convert_input_array(y, self.objective)
+            return y_
+
+        is_cls = getattr(self, "_estimator_type", None)
+        if isinstance(is_cls, str):
+            is_cls = is_cls == "classifier"
+        do_cls = is_cls is True or (is_cls is None and self.objective == "LogLoss")
+
+        if do_cls and hasattr(self, "classes_") and len(self.classes_) >= 2:
+            if hasattr(y_sq, "to_numpy"):
+                y_raw = np.asarray(y_sq.to_numpy())
+            elif is_scipy_sparse(y_sq):
+                y_raw = np.asarray(y_sq.toarray()).squeeze()
+            else:
+                y_raw = np.asarray(y_sq)
+            y_raw = y_raw.ravel()
+
+            if len(self.classes_) == 2:
+                pos = y_raw == self.classes_[1]
+                neg = y_raw == self.classes_[0]
+                if np.all(pos | neg):
+                    return np.ascontiguousarray(pos.astype(np.float64))
+            else:
+                idx = np.searchsorted(self.classes_, y_raw)
+                valid = (idx < len(self.classes_)) & (
+                    self.classes_[np.minimum(idx, len(self.classes_) - 1)] == y_raw
+                )
+                if np.all(valid):
+                    one_hot = np.eye(len(self.classes_), dtype=np.float64)[idx]
+                    return np.ascontiguousarray(one_hot.ravel(order="F"))
+
+        y_, _ = convert_input_array(y, self.objective)
+        return y_
+
     def _validate_features(self, features: List[str]):
-        if len(features) > 0 and hasattr(self, "feature_names_in_"):
+        if (
+            len(features) > 0
+            and hasattr(self, "feature_names_in_")
+            and self.feature_names_in_
+        ):
             if features[0] != "0" and self.feature_names_in_[0] != "0":
                 if features != self.feature_names_in_:
                     raise ValueError(
                         f"Columns mismatch between data {features} passed, and data {self.feature_names_in_} used at fit."
                     )
+        n_features = getattr(self, "n_features_", 0)
+        if n_features and len(features) != n_features:
+            raise ValueError(
+                f"Columns mismatch: the data has {len(features)} features, but the model was fitted with {n_features} features."
+            )
 
     def predict_intervals(self, X, parallel: Union[bool, None] = None) -> dict:
         """
@@ -870,7 +957,7 @@ class PerpetualBooster:
         Returns
         -------
         predictions : ndarray of shape (n_samples,)
-            The predicted values (log-odds for classification, raw values for regression).
+            The predicted class labels for classification and the raw values for regression.
         """
         if not self.is_fitted:
             raise ValueError("PerpetualBooster is not fitted yet")
@@ -895,24 +982,22 @@ class PerpetualBooster:
             )
         elif len(self.classes_) == 2:
             if is_polars:
-                return np.rint(
-                    self.booster.predict_proba_columnar(
-                        columns=columns,
-                        masks=masks,
-                        rows=rows,
-                        parallel=parallel,
-                        calibrated=False,
-                    )
-                ).astype(int)
-            return np.rint(
-                self.booster.predict_proba(
+                probabilities = self.booster.predict_proba_columnar(
+                    columns=columns,
+                    masks=masks,
+                    rows=rows,
+                    parallel=parallel,
+                    calibrated=False,
+                )
+            else:
+                probabilities = self.booster.predict_proba(
                     flat_data=flat_data,
                     rows=rows,
                     cols=cols,
                     parallel=parallel,
                     calibrated=False,
                 )
-            ).astype(int)
+            return np.asarray(self.classes_)[np.rint(probabilities).astype(int)]
         else:
             if is_polars:
                 preds = self.booster.predict_columnar(
@@ -1057,7 +1142,7 @@ class PerpetualBooster:
 
     def predict_log_proba(self, X, parallel: Union[bool, None] = None) -> np.ndarray:
         """
-        Predict class log-probabilities with the fitted booster on new data.
+        Predict the raw class scores (log-odds) with the fitted booster on new data.
 
         Only valid for classification tasks.
 
@@ -1070,8 +1155,10 @@ class PerpetualBooster:
 
         Returns
         -------
-        log_probabilities : ndarray of shape (n_samples, n_classes)
-            The log-probabilities of each class.
+        log_odds : ndarray
+            The raw model output (log-odds) of shape ``(n_samples,)`` for binary
+            classification and ``(n_samples, n_classes)`` for multi-class classification.
+            Use ``np.log(model.predict_proba(X))`` for the log-probabilities.
         """
         is_polars = type_df(X) == "polars_df"
         if is_polars:
@@ -1661,11 +1748,27 @@ class PerpetualBooster:
         params : dict
             Parameter names mapped to their values.
         """
-        signature = inspect.signature(self.__init__)
-        parameters = signature.parameters.keys()
-        return {
-            param: getattr(self, param) for param in parameters if hasattr(self, param)
-        }
+        # The signature of a subclass might only list some of the parameters, the others
+        # are passed on through ``**kwargs``. Without them `clone` and `set_params` would
+        # silently reset those parameters.
+        names: List[str] = []
+        for init in (type(self).__init__, PerpetualBooster.__init__):
+            for name, parameter in inspect.signature(init).parameters.items():
+                if (
+                    name != "self"
+                    and parameter.kind
+                    not in (
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.VAR_KEYWORD,
+                    )
+                    and name not in names
+                ):
+                    names.append(name)
+        params = {name: getattr(self, name) for name in names if hasattr(self, name)}
+        objective_parameter = getattr(self, "objective_parameter", None)
+        if objective_parameter is not None:
+            params["objective_parameter"] = objective_parameter
+        return params
 
     def set_params(self, **params: Any) -> Self:
         """

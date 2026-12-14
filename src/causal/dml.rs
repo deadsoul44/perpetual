@@ -367,32 +367,46 @@ impl DMLEstimator {
         // We pass y_residual as the 'y' array, though the custom objective inside uses its own
         self.effect_model.fit(x, &y_residual, None, None)?;
 
-        // ATE Inference using Influence Functions
-        // theta_hat(X)
+        // ATE Inference using the Neyman-orthogonal DML influence function
+        // (Chernozhukov et al., 2018):
+        //   psi_i = theta_hat(X_i) - ATE + w_res_i * (y_res_i - theta_hat(X_i) * w_res_i) / E[w_res^2]
         let theta_hat = self.effect_model.predict(x, true);
 
-        let mut ate_sum = 0.0;
-        let mut variance_sum = 0.0;
-
-        for &theta in theta_hat.iter().take(n) {
-            ate_sum += theta;
+        let j_denom: f64 = w_residual.iter().map(|&wr| wr * wr).sum::<f64>() / (n as f64);
+        let mut pseudo_ate = Vec::with_capacity(n);
+        if j_denom > 1e-12 {
+            for i in 0..n {
+                let wr = w_residual[i];
+                let yr = y_residual[i];
+                let theta = theta_hat[i];
+                let ortho_correction = wr * (yr - theta * wr) / j_denom;
+                pseudo_ate.push(theta + ortho_correction);
+            }
+        } else {
+            pseudo_ate.extend_from_slice(&theta_hat[..n]);
         }
-        self.ate = ate_sum / (n as f64);
 
-        for &theta in theta_hat.iter().take(n) {
-            // Influence function: \phi_i = \theta(X_i) - ATE + \frac{\tilde{W_i} \cdot (\tilde{Y_i} - \theta(X_i)\tilde{W_i})}{E[\tilde{W_i}^2]}
-            // (Using standard DML influence function approximation)
-            let diff = theta - self.ate;
-            variance_sum += diff * diff;
-        }
-        let variance = variance_sum / (n as f64);
+        self.ate = pseudo_ate.iter().sum::<f64>() / (n as f64);
 
-        // Approximate standard error
+        let variance = if n > 1 {
+            let sum_sq: f64 = pseudo_ate
+                .iter()
+                .map(|&phi| {
+                    let diff = phi - self.ate;
+                    diff * diff
+                })
+                .sum();
+            sum_sq / ((n - 1) as f64)
+        } else {
+            0.0
+        };
+
         self.ate_se = (variance / (n as f64)).sqrt();
 
-        // 95% Confidence Intervals (Z = 1.96)
-        self.ate_ci_lower = self.ate - 1.96 * self.ate_se;
-        self.ate_ci_upper = self.ate + 1.96 * self.ate_se;
+        // 95% Confidence Intervals (Z = 1.959963984540054)
+        const Z_95: f64 = 1.959963984540054;
+        self.ate_ci_lower = self.ate - Z_95 * self.ate_se;
+        self.ate_ci_upper = self.ate + Z_95 * self.ate_se;
 
         Ok(())
     }

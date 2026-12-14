@@ -36,16 +36,10 @@ impl ObjectiveFunction for AbsoluteLoss {
     ) -> (Vec<f32>, Option<Vec<f32>>) {
         let len = y.len();
         let mut g = Vec::with_capacity(len);
-        let mut h = Vec::with_capacity(len);
-
-        // Pseudo-Hessian trick: L1 loss has 0 hessian everywhere except non-differentiable at 0.
-        // GBMs often use a small constant for hessian to allow trees to build, or a pseudo-huber approach.
-        // XGBoost and LightGBM handle L1 by setting hessian to essentially 1.0 or weights.
-        // Or leaf refreshing after tree built (for XGBoost). We'll set H to a small constant.
         let h_val = 1.0_f32;
-
         match sample_weight {
             Some(w) => {
+                let mut h = Vec::with_capacity(len);
                 for i in 0..len {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
@@ -80,9 +74,8 @@ impl ObjectiveFunction for AbsoluteLoss {
                     };
 
                     g.push(sign);
-                    h.push(h_val);
                 }
-                (g, Some(h))
+                (g, None)
             }
         }
     }
@@ -113,6 +106,104 @@ impl ObjectiveFunction for AbsoluteLoss {
 
     fn default_metric(&self) -> Metric {
         Metric::RootMeanSquaredError
+    }
+
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut g = Vec::with_capacity(len);
+        let mut l = Vec::with_capacity(len);
+
+        match sample_weight {
+            Some(w) => {
+                let mut h = Vec::with_capacity(len);
+                for i in 0..len {
+                    let diff = yhat[i] - y[i];
+                    let w_val = w[i] as f32;
+                    let sign = if diff > 0.0 {
+                        1.0
+                    } else if diff < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    g.push(sign * w_val);
+                    h.push(w_val);
+                    l.push((diff.abs() * w[i]) as f32);
+                }
+                (g, Some(h), l)
+            }
+            None => {
+                for i in 0..len {
+                    let diff = yhat[i] - y[i];
+                    let sign = if diff > 0.0 {
+                        1.0
+                    } else if diff < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    g.push(sign);
+                    l.push(diff.abs() as f32);
+                }
+                (g, None, l)
+            }
+        }
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        match sample_weight {
+            Some(w) => {
+                let h = hess.get_or_insert_with(|| vec![0.0; len]);
+                if h.len() != len {
+                    h.resize(len, 0.0);
+                }
+                for i in 0..len {
+                    let diff = yhat[i] - y[i];
+                    let w_val = w[i] as f32;
+                    let sign = if diff > 0.0 {
+                        1.0
+                    } else if diff < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    grad[i] = sign * w_val;
+                    h[i] = w_val;
+                    loss[i] = (diff.abs() * w[i]) as f32;
+                }
+            }
+            None => {
+                *hess = None;
+                for i in 0..len {
+                    let diff = yhat[i] - y[i];
+                    let sign = if diff > 0.0 {
+                        1.0
+                    } else if diff < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    grad[i] = sign;
+                    loss[i] = diff.abs() as f32;
+                }
+            }
+        }
     }
 
     fn requires_batch_evaluation(&self) -> bool {
@@ -176,11 +267,10 @@ mod tests {
         let loss_fn = AbsoluteLoss::default();
 
         let (g, h) = loss_fn.gradient(&y, &yhat, None, None);
-        let h = h.unwrap();
         // yhat - y: -1, 1, 0
         // sign: -1, 1, 0
         assert_eq!(g, vec![-1.0, 1.0, 0.0]);
-        assert_eq!(h, vec![1.0, 1.0, 1.0]);
+        assert!(h.is_none());
 
         let w = vec![2.0, 0.5, 1.0];
         let (gw, hw) = loss_fn.gradient(&y, &yhat, Some(&w), None);

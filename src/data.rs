@@ -385,19 +385,17 @@ where
 {
     /// Generate a jagged array from a vector of vectors
     pub fn from_vecs(vecs: &[Vec<T>]) -> Self {
-        let mut data = Vec::new();
-        let mut ends = Vec::new();
+        let total_len: usize = vecs.iter().map(Vec::len).sum();
+        let mut data = Vec::with_capacity(total_len);
+        let mut ends = Vec::with_capacity(vecs.len());
         let mut e = 0;
-        let mut n_records = 0;
         for vec in vecs {
-            for v in vec {
-                data.push(*v);
-            }
+            data.extend_from_slice(vec);
             e += vec.len();
             ends.push(e);
-            n_records += e;
         }
         let cols = vecs.len();
+        let n_records = data.len();
 
         JaggedMatrix {
             data,
@@ -588,6 +586,8 @@ mod tests {
     fn test_jagged_matrix_get_col_mut() {
         let vecs = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
         let mut jm = JaggedMatrix::from_vecs(&vecs);
+        assert_eq!(jm.n_records, 4);
+        assert_eq!(jm.cols, 2);
         let col = jm.get_col_mut(0);
         col[0] = 99.0;
         assert_eq!(jm.data[0], 99.0);

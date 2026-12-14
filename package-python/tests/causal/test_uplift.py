@@ -54,6 +54,30 @@ class TestUpliftBooster(unittest.TestCase):
         preds_new = new_model.predict(self.X)
         np.testing.assert_allclose(preds_old, preds_new, atol=1e-5)
 
+    def test_categorical_mapping_preserved_at_predict(self):
+        rng = np.random.default_rng(42)
+        n = 120
+        cats = rng.choice(["alpha", "beta", "gamma"], size=n)
+        X_df = pd.DataFrame(
+            {
+                "x0": rng.normal(size=n),
+                "cat": pd.Categorical(cats),
+            }
+        )
+        w = rng.integers(0, 2, size=n)
+        effect = np.where(cats == "gamma", 3.0, -1.0)
+        y = X_df["x0"].to_numpy() + w * effect + rng.normal(scale=0.1, size=n)
+
+        model = UpliftBooster(
+            outcome_budget=0.2, propensity_budget=0.2, effect_budget=0.2
+        )
+        model.fit(X_df, w, y)
+        full_preds = model.predict(X_df)
+
+        mask = X_df["cat"] == "gamma"
+        sub_preds = model.predict(X_df.loc[mask])
+        np.testing.assert_allclose(sub_preds, full_preds[mask.to_numpy()], atol=1e-6)
+
     def test_invalid_inputs(self):
         model = UpliftBooster()
         with self.assertRaises(Exception):

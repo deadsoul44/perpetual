@@ -24,6 +24,10 @@ test_that("Multiclass prediction with perpetual() and predict()", {
   # Each row should sum to 1
   row_sums <- rowSums(preds_prob)
   expect_equal(row_sums, rep(1, nrow(X)), tolerance = 1e-6)
+
+  # Argmax of predicted probabilities should match predicted classes
+  expect_equal(max.col(preds_prob, ties.method = "first"), preds_class)
+  expect_gt(mean(preds_class == y), 0.9)
   
   # Raw predictions
   preds_raw <- predict(model, X, type = "raw")

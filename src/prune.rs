@@ -19,7 +19,7 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
-        let full_yhat = self.prepare_for_pruning(data, y, sample_weight, group)?;
+        let mut full_yhat = self.prepare_for_pruning(data, y, sample_weight, group)?;
         let objective_fn = &self.cfg.objective;
 
         for tree in &mut self.trees {
@@ -30,6 +30,7 @@ impl PerpetualBooster {
             let init_losses = objective_fn.loss(y, &yhat_others, sample_weight, group);
             let init_loss = init_losses.iter().sum::<f32>() / init_losses.len() as f32;
 
+            let old_len = tree.nodes.len();
             tree.prune_bottom_up(
                 data,
                 &self.cfg.missing,
@@ -40,6 +41,12 @@ impl PerpetualBooster {
                 group,
                 &yhat_others,
             );
+            if tree.nodes.len() != old_len {
+                let new_preds = tree.predict(data, false, &self.cfg.missing);
+                for ((fy, &yo), &np) in full_yhat.iter_mut().zip(yhat_others.iter()).zip(new_preds.iter()) {
+                    *fy = yo + np;
+                }
+            }
         }
 
         self.trees.retain(|t| t.nodes.len() > 1);
@@ -285,7 +292,7 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
-        let full_yhat = self.prepare_for_pruning(data, y, sample_weight, group)?;
+        let mut full_yhat = self.prepare_for_pruning(data, y, sample_weight, group)?;
         let objective_fn = &self.cfg.objective;
 
         for tree in &mut self.trees {
@@ -296,6 +303,7 @@ impl PerpetualBooster {
             let init_losses = objective_fn.loss(y, &yhat_others, sample_weight, group);
             let init_loss = init_losses.iter().sum::<f32>() / init_losses.len() as f32;
 
+            let old_len = tree.nodes.len();
             tree.prune(
                 data,
                 &self.cfg.missing,
@@ -306,6 +314,12 @@ impl PerpetualBooster {
                 group,
                 &yhat_others,
             );
+            if tree.nodes.len() != old_len {
+                let new_preds = tree.predict(data, false, &self.cfg.missing);
+                for ((fy, &yo), &np) in full_yhat.iter_mut().zip(yhat_others.iter()).zip(new_preds.iter()) {
+                    *fy = yo + np;
+                }
+            }
         }
 
         self.trees.retain(|t| t.nodes.len() > 1);
@@ -319,7 +333,7 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
-        let full_yhat = self.prepare_for_pruning(data, y, sample_weight, group)?;
+        let mut full_yhat = self.prepare_for_pruning(data, y, sample_weight, group)?;
         let objective_fn = &self.cfg.objective;
 
         for tree in &mut self.trees {
@@ -330,6 +344,7 @@ impl PerpetualBooster {
             let init_losses = objective_fn.loss(y, &yhat_others, sample_weight, group);
             let init_loss = init_losses.iter().sum::<f32>() / init_losses.len() as f32;
 
+            let old_len = tree.nodes.len();
             tree.prune_statistical(
                 data,
                 &self.cfg.missing,
@@ -340,6 +355,12 @@ impl PerpetualBooster {
                 group,
                 &yhat_others,
             );
+            if tree.nodes.len() != old_len {
+                let new_preds = tree.predict(data, false, &self.cfg.missing);
+                for ((fy, &yo), &np) in full_yhat.iter_mut().zip(yhat_others.iter()).zip(new_preds.iter()) {
+                    *fy = yo + np;
+                }
+            }
         }
 
         self.trees.retain(|t| t.nodes.len() > 1);
@@ -437,9 +458,10 @@ impl Tree {
                 }
             }
         }
+        self.refresh_metadata();
     }
 
-    /// Compute loss at the leaf reached by row
+    /// Compute loss along the root-to-leaf path reached by `row`.
     #[allow(clippy::too_many_arguments)]
     pub fn predict_loss(
         &self,
@@ -453,15 +475,20 @@ impl Tree {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) {
+        let sw_row = sample_weight.map(|sw| sw[row]);
+        let use_single = !objective_fn.requires_batch_evaluation() && group.is_none();
+        let single_group = [1_u64];
+        let row_group = group.map(|_| &single_group[..]);
         let mut idx = 0;
         loop {
             let node = &self.nodes[&idx];
-            let loss = objective_fn.loss(
-                &[y[row]],
-                &[node.weight_value as f64 + yhat_others[row]],
-                sample_weight,
-                group,
-            )[0];
+            let yhat_row = node.weight_value as f64 + yhat_others[row];
+            let loss = if use_single {
+                objective_fn.loss_single(y[row], yhat_row, sw_row)
+            } else {
+                let sw_slice = sw_row.as_ref().map(std::slice::from_ref);
+                objective_fn.loss(&[y[row]], &[yhat_row], sw_slice, row_group)[0]
+            };
             node_losses.get_mut(&idx).unwrap().push(loss);
             if node.is_leaf {
                 break;
@@ -483,13 +510,20 @@ impl Tree {
         group: Option<&[u64]>,
         yhat_others: &[f64],
     ) {
-        let _old_length = self.nodes.len();
         let mut node_losses: HashMap<usize, Vec<f32>> = self.nodes.keys().map(|&k| (k, Vec::new())).collect();
 
         for &i in &data.index {
-            let (pred, nid) = self.predict_row_and_node_idx(data, i, missing);
-            let loss = objective_fn.loss(&[y[i]], &[pred + yhat_others[i]], sample_weight, group)[0];
-            node_losses.get_mut(&nid).unwrap().push(loss);
+            self.predict_loss(
+                data,
+                i,
+                missing,
+                objective_fn,
+                yhat_others,
+                &mut node_losses,
+                y,
+                sample_weight,
+                group,
+            );
         }
 
         let node_stats: HashMap<usize, (f32, usize)> = node_losses
@@ -578,18 +612,7 @@ impl Tree {
             }
         }
 
-        let _new_length = self.nodes.len();
-    }
-
-    fn predict_row_and_node_idx(&self, data: &Matrix<f64>, row: usize, missing: &f64) -> (f64, usize) {
-        let mut idx = 0;
-        loop {
-            let node = &self.nodes[&idx];
-            if node.is_leaf {
-                return (node.weight_value as f64, idx);
-            }
-            idx = node.get_child_idx(data.get(row, node.split_feature), missing);
-        }
+        self.refresh_metadata();
     }
 
     /// Prune using 1-SE rule (statistical significance)
@@ -733,7 +756,7 @@ impl Tree {
             }
         }
 
-        let _new_length = self.nodes.len();
+        self.refresh_metadata();
     }
 }
 

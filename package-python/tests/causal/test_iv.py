@@ -1,6 +1,7 @@
 import unittest
 
 import numpy as np
+import pandas as pd
 from perpetual.iv import IVBooster
 
 
@@ -45,10 +46,29 @@ class TestIVBooster(unittest.TestCase):
         self.assertIn("stage2", json_str)
 
         new_model = IVBooster.from_json(json_str)
-        new_model = IVBooster.from_json(json_str)
         preds_old = model.predict(self.X, w_counterfactual=self.w)
         preds_new = new_model.predict(self.X, w_counterfactual=self.w)
         np.testing.assert_allclose(preds_old, preds_new, atol=1e-5)
+
+    def test_categorical_mapping_preserved_at_predict(self):
+        rng = np.random.default_rng(7)
+        n = 120
+        cats = rng.choice(["low", "mid", "high"], size=n)
+        X_df = pd.DataFrame({"x0": rng.normal(size=n), "grp": pd.Categorical(cats)})
+        Z = rng.normal(size=(n, 1))
+        u = rng.normal(size=n)
+        w = 0.8 * Z[:, 0] + 0.4 * u + rng.normal(scale=0.1, size=n)
+        y = 2.0 * w + np.where(cats == "high", 5.0, 0.0) + u
+
+        model = IVBooster(stage1_budget=0.2, stage2_budget=0.2)
+        model.fit(X_df, Z, y, w)
+        full_preds = model.predict(X_df, w_counterfactual=np.ones(n))
+
+        mask = X_df["grp"] == "high"
+        sub_preds = model.predict(
+            X_df.loc[mask], w_counterfactual=np.ones(int(mask.sum()))
+        )
+        np.testing.assert_allclose(sub_preds, full_preds[mask.to_numpy()], atol=1e-6)
 
 
 if __name__ == "__main__":

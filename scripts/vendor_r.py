@@ -410,9 +410,6 @@ def patch_vendored_cargo_tomls(vendor_dir):
                 except Exception:
                     pass
 
-    # 7. Fix checksums for potential missing files
-    fix_checksums(vendor_dir)
-
 
 def fix_checksums(vendor_dir):
     print(f"Scanning {vendor_dir} for checksum issues...")

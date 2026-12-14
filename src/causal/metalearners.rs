@@ -38,7 +38,7 @@ fn create_booster(
     PerpetualBooster::new(
         objective,
         budget,
-        0.0, // Set base_score to 0.0 for causal models to ensure stable diffs
+        f64::NAN, // Auto-compute objective-optimal initial value (mean, log-odds, etc.)
         max_bin,
         num_threads,
         monotone_constraints,
@@ -244,7 +244,7 @@ impl TLearner {
             terminate_missing_features.clone(),
             missing_node_treatment,
             log_iterations,
-            seed + 1,
+            seed,
             reset,
             categorical_features.clone(),
             timeout,

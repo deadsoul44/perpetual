@@ -1,7 +1,7 @@
 //! Conformalized Quantile Regression (CQR)
 //!
 //! Prediction intervals are obtained by training two separate quantile models
-//! (for `alpha/2` and `1 - alpha/2`) and kemudian correcting the boundaries
+//! (for `alpha/2` and `1 - alpha/2`) and then correcting the boundaries
 //! using a calibration score calculated on a held-out set.
 //!
 //! This implementation follows the CQR procedure to ensure marginal coverage.
@@ -16,6 +16,36 @@ pub type CalData<'a> = (&'a Matrix<'a, f64>, &'a [f64], &'a [f64]);
 pub type CalDataColumnar<'a> = (&'a ColumnarMatrix<'a, f64>, &'a [f64], &'a [f64]);
 
 impl PerpetualBooster {
+    /// Build a quantile booster for CQR inheriting the parent booster's configuration.
+    fn make_cqr_quantile_booster(&self, quantile: f64) -> Result<PerpetualBooster, PerpetualError> {
+        PerpetualBooster::new(
+            Objective::QuantileLoss {
+                quantile: Some(quantile),
+            },
+            self.cfg.budget,
+            f64::NAN,
+            self.cfg.max_bin,
+            self.cfg.num_threads,
+            self.cfg.monotone_constraints.clone(),
+            self.cfg.interaction_constraints.clone(),
+            self.cfg.force_children_to_bound_parent,
+            self.cfg.missing,
+            self.cfg.allow_missing_splits,
+            self.cfg.create_missing_branch,
+            self.cfg.terminate_missing_features.clone(),
+            self.cfg.missing_node_treatment,
+            self.cfg.log_iterations,
+            self.cfg.seed,
+            Some(true),
+            self.cfg.categorical_features.clone(),
+            self.cfg.timeout,
+            self.cfg.iteration_limit,
+            self.cfg.memory_limit,
+            self.cfg.stopping_rounds,
+            false,
+        )
+    }
+
     /// Calibrate models using Conformalized Quantile Regression (CQR).
     ///
     /// This method fits two separate quantile regression models on the training data
@@ -41,17 +71,10 @@ impl PerpetualBooster {
         let (x_cal, y_cal, alpha) = data_cal;
 
         for alpha_ in alpha {
-            let lower_quantile = Some(alpha_ / 2.0);
-            let mut model_lower = PerpetualBooster::default().set_objective(Objective::QuantileLoss {
-                quantile: lower_quantile,
-            });
+            let mut model_lower = self.make_cqr_quantile_booster(alpha_ / 2.0)?;
             model_lower.fit(data, y, sample_weight, group)?;
 
-            let upper_quantile = Some(1.0 - alpha_ / 2.0);
-            let mut model_upper = PerpetualBooster::default().set_objective(Objective::QuantileLoss {
-                quantile: upper_quantile,
-            });
-
+            let mut model_upper = self.make_cqr_quantile_booster(1.0 - alpha_ / 2.0)?;
             model_upper.fit(data, y, sample_weight, group)?;
 
             let y_cal_pred_lower = model_lower.predict(x_cal, true);
@@ -81,17 +104,10 @@ impl PerpetualBooster {
         let (x_cal, y_cal, alpha) = data_cal;
 
         for alpha_ in alpha {
-            let lower_quantile = Some(alpha_ / 2.0);
-            let mut model_lower = PerpetualBooster::default().set_objective(Objective::QuantileLoss {
-                quantile: lower_quantile,
-            });
+            let mut model_lower = self.make_cqr_quantile_booster(alpha_ / 2.0)?;
             model_lower.fit_columnar(data, y, sample_weight, group)?;
 
-            let upper_quantile = Some(1.0 - alpha_ / 2.0);
-            let mut model_upper = PerpetualBooster::default().set_objective(Objective::QuantileLoss {
-                quantile: upper_quantile,
-            });
-
+            let mut model_upper = self.make_cqr_quantile_booster(1.0 - alpha_ / 2.0)?;
             model_upper.fit_columnar(data, y, sample_weight, group)?;
 
             let y_cal_pred_lower = model_lower.predict_columnar(x_cal, true);

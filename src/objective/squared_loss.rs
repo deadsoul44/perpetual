@@ -1,5 +1,5 @@
 //! Squared Loss function for regression.
-use crate::{metrics::evaluation::Metric, objective::ObjectiveFunction};
+use crate::objective::ObjectiveFunction;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone)]
@@ -61,11 +61,8 @@ impl ObjectiveFunction for SquaredLoss {
         }
     }
 
-    // `initial_value`: inherits the default weighted-mean implementation from the trait.
-
-    fn default_metric(&self) -> Metric {
-        Metric::RootMeanSquaredLogError
-    }
+    // `initial_value` and `default_metric`: inherit the trait defaults
+    // (weighted mean and `RootMeanSquaredError`).
 
     fn gradient_and_loss(
         &self,

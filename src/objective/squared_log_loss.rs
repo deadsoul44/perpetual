@@ -65,7 +65,10 @@ impl ObjectiveFunction for SquaredLogLoss {
                     let diff = yhat_log - y_log;
 
                     g.push(diff / yhat_plus_1 * w_val);
-                    h.push((1.0 - diff) / (yhat_plus_1 * yhat_plus_1) * w_val);
+                    // Gauss-Newton positive-definite Hessian: 1 / (yhat + 1)^2.
+                    // The exact second derivative (1 - diff) / (yhat + 1)^2 becomes negative
+                    // whenever ln(yhat + 1) - ln(y + 1) > 1, destabilizing Newton updates.
+                    h.push(w_val / (yhat_plus_1 * yhat_plus_1));
                 }
                 (g, Some(h))
             }
@@ -83,7 +86,7 @@ impl ObjectiveFunction for SquaredLogLoss {
                     let diff = yhat_log - y_log;
 
                     g.push(diff / yhat_plus_1);
-                    h.push((1.0 - diff) / (yhat_plus_1 * yhat_plus_1));
+                    h.push(1.0 / (yhat_plus_1 * yhat_plus_1));
                 }
                 (g, Some(h))
             }
@@ -120,6 +123,65 @@ impl ObjectiveFunction for SquaredLogLoss {
 
     fn default_metric(&self) -> Metric {
         Metric::RootMeanSquaredLogError
+    }
+
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut grad = vec![0.0; len];
+        let mut hess = Some(vec![0.0; len]);
+        let mut loss = vec![0.0; len];
+        self.gradient_and_loss_into(y, yhat, sample_weight, group, &mut grad, &mut hess, &mut loss);
+        (grad, hess, loss)
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
+        let eps64 = 1e-6_f64;
+
+        match sample_weight {
+            Some(w) => {
+                for i in 0..len {
+                    let y_plus_1 = y[i].max(-1.0 + eps64) + 1.0;
+                    let yhat_plus_1 = yhat[i].max(-1.0 + eps64) + 1.0;
+                    let diff = yhat_plus_1.ln() - y_plus_1.ln();
+                    let wi = w[i];
+                    let inv_yhat = 1.0 / (yhat_plus_1 as f32);
+                    grad[i] = (diff as f32) * inv_yhat * (wi as f32);
+                    h[i] = (wi as f32) * inv_yhat * inv_yhat;
+                    loss[i] = (0.5 * diff * diff * wi) as f32;
+                }
+            }
+            None => {
+                for i in 0..len {
+                    let y_plus_1 = y[i].max(-1.0 + eps64) + 1.0;
+                    let yhat_plus_1 = yhat[i].max(-1.0 + eps64) + 1.0;
+                    let diff = yhat_plus_1.ln() - y_plus_1.ln();
+                    let inv_yhat = 1.0 / (yhat_plus_1 as f32);
+                    grad[i] = (diff as f32) * inv_yhat;
+                    h[i] = inv_yhat * inv_yhat;
+                    loss[i] = (0.5 * diff * diff) as f32;
+                }
+            }
+        }
     }
 
     fn requires_batch_evaluation(&self) -> bool {
@@ -184,14 +246,18 @@ mod tests {
         // yhat_plus_1 = 1.0
         // g = diff / 1.0 = -ln(2) approx -0.693147
         assert!((g[0] as f64 - (-std::f64::consts::LN_2)).abs() < 1e-6);
-        // h = (1 - diff) / 1.0 = 1 + ln(2) approx 1.693147
-        assert!((h[0] - 1.6931472).abs() < 1e-6);
+        // Gauss-Newton h = 1 / (yhat + 1)^2 = 1.0
+        assert!((h[0] - 1.0).abs() < 1e-6);
 
         // Weighted
         let w = vec![2.0, 0.5];
         let (gw, hw) = loss_fn.gradient(&y, &yhat, Some(&w), None);
         assert!((gw[0] as f64 - (-std::f64::consts::LN_2 * 2.0)).abs() < 1e-6);
-        assert!((hw.unwrap()[0] - 1.6931472 * 2.0).abs() < 1e-6);
+        assert!((hw.unwrap()[0] - 2.0).abs() < 1e-6);
+
+        // Large overprediction (diff = ln(11) > 1): Gauss-Newton Hessian stays strictly positive
+        let (_, h_over) = loss_fn.gradient(&[0.0], &[10.0], None, None);
+        assert!((h_over.unwrap()[0] - (1.0 / 121.0)).abs() < 1e-6);
     }
 
     #[test]
@@ -213,7 +279,7 @@ mod tests {
         let loss_fn = SquaredLogLoss::default();
         let (g, h, l) = loss_fn.gradient_and_loss(&y, &yhat, None, None);
         assert!((g[0] as f64 - (-std::f64::consts::LN_2)).abs() < 1e-6);
-        assert!((h.unwrap()[0] - 1.6931472).abs() < 1e-6);
+        assert!((h.unwrap()[0] - 1.0).abs() < 1e-6);
         assert!((l[0] - 0.2402265).abs() < 1e-6);
     }
 
@@ -227,7 +293,7 @@ mod tests {
         let mut loss = vec![0.0; 2];
         loss_fn.gradient_and_loss_into(&y, &yhat, None, None, &mut grad, &mut hess, &mut loss);
         assert!((grad[0] as f64 - (-std::f64::consts::LN_2)).abs() < 1e-6);
-        assert!((hess.unwrap()[0] - 1.6931472).abs() < 1e-6);
+        assert!((hess.unwrap()[0] - 1.0).abs() < 1e-6);
         assert!((loss[0] - 0.2402265).abs() < 1e-6);
     }
 

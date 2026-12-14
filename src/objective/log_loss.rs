@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 /// Log Loss (binary cross-entropy) objective.
 pub struct LogLoss {}
 
+/// Numerically stable binary cross-entropy: `max(f, 0) - y * f + ln(1 + exp(-|f|))`.
+/// Avoids `0 * -inf = NaN` for large logits where `sigmoid(f)` rounds to `0` or `1`.
+#[inline]
+fn stable_log_loss(y: f64, yhat: f64) -> f64 {
+    yhat.max(0.0) - y * yhat + (-yhat.abs()).exp().ln_1p()
+}
+
 impl ObjectiveFunction for LogLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
@@ -15,18 +22,12 @@ impl ObjectiveFunction for LogLoss {
                 .iter()
                 .zip(yhat)
                 .zip(sample_weight)
-                .map(|((y_, yhat_), w_)| {
-                    let p = 1.0_f64 / (1.0_f64 + (-*yhat_).exp());
-                    (-(*y_ * p.ln() + (1.0_f64 - *y_) * ((1.0_f64 - p).ln())) * *w_) as f32
-                })
+                .map(|((y_, yhat_), w_)| (stable_log_loss(*y_, *yhat_) * *w_) as f32)
                 .collect(),
             None => y
                 .iter()
                 .zip(yhat)
-                .map(|(y_, yhat_)| {
-                    let p = 1.0_f64 / (1.0_f64 + (-*yhat_).exp());
-                    (-(*y_ * p.ln() + (1.0_f64 - *y_) * ((1.0_f64 - p).ln()))) as f32
-                })
+                .map(|(y_, yhat_)| stable_log_loss(*y_, *yhat_) as f32)
                 .collect(),
         }
     }
@@ -120,8 +121,7 @@ impl ObjectiveFunction for LogLoss {
                     g.push((p - y_val) * w_val);
                     h.push(p * (1.0 - p) * w_val);
                     // Loss uses f64 for precision
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    l.push((-(y[i] * p64.ln() + (1.0 - y[i]) * (1.0 - p64).ln()) * w[i]) as f32);
+                    l.push((stable_log_loss(y[i], yhat[i]) * w[i]) as f32);
                 }
             }
             None => {
@@ -132,8 +132,7 @@ impl ObjectiveFunction for LogLoss {
                     g.push(p - y_val);
                     h.push(p * (1.0 - p));
                     // Loss uses f64 for precision
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    l.push((-(y[i] * p64.ln() + (1.0 - y[i]) * (1.0 - p64).ln())) as f32);
+                    l.push(stable_log_loss(y[i], yhat[i]) as f32);
                 }
             }
         }
@@ -161,8 +160,7 @@ impl ObjectiveFunction for LogLoss {
                     let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
                     grad[i] = (p - y_val) * w_val;
                     h[i] = p * (1.0 - p) * w_val;
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    loss[i] = (-(y[i] * p64.ln() + (1.0 - y[i]) * (1.0 - p64).ln()) * w[i]) as f32;
+                    loss[i] = (stable_log_loss(y[i], yhat[i]) * w[i]) as f32;
                 }
             }
             None => {
@@ -172,8 +170,7 @@ impl ObjectiveFunction for LogLoss {
                     let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
                     grad[i] = p - y_val;
                     h[i] = p * (1.0 - p);
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    loss[i] = (-(y[i] * p64.ln() + (1.0 - y[i]) * (1.0 - p64).ln())) as f32;
+                    loss[i] = stable_log_loss(y[i], yhat[i]) as f32;
                 }
             }
         }
@@ -187,8 +184,7 @@ impl ObjectiveFunction for LogLoss {
 impl LogLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        let p = 1.0_f64 / (1.0_f64 + (-yhat).exp());
-        let l = -(y * p.ln() + (1.0_f64 - y) * (1.0_f64 - p).ln());
+        let l = stable_log_loss(y, yhat);
         match sample_weight {
             Some(w) => (l * w) as f32,
             None => l as f32,
@@ -217,6 +213,12 @@ mod tests {
         // h = p * (1 - p) = 0.731 * 0.269 = 0.1966119
         assert!((g[0] - (-0.2689414)).abs() < 1e-6);
         assert!((h[0] - 0.1966119).abs() < 1e-6);
+
+        // Extreme logits must remain finite (no 0 * -inf = NaN)
+        let l_ext = loss_fn.loss(&[1.0, 0.0, 1.0, 0.0], &[50.0, -50.0, -50.0, 50.0], None, None);
+        assert!(l_ext.iter().all(|v| v.is_finite()));
+        assert!(l_ext[0] < 1e-12 && l_ext[1] < 1e-12);
+        assert!((l_ext[2] - 50.0).abs() < 1e-4 && (l_ext[3] - 50.0).abs() < 1e-4);
     }
 
     #[test]

@@ -119,6 +119,78 @@ impl ObjectiveFunction for TweedieLoss {
         Metric::RootMeanSquaredError
     }
 
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut grad = vec![0.0; len];
+        let mut hess = Some(vec![0.0; len]);
+        let mut loss = vec![0.0; len];
+        self.gradient_and_loss_into(y, yhat, sample_weight, group, &mut grad, &mut hess, &mut loss);
+        (grad, hess, loss)
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
+        let p = self.p.unwrap_or(1.5);
+        let term1 = 1.0 - p;
+        let term2 = 2.0 - p;
+        let t1_32 = term1 as f32;
+        let t2_32 = term2 as f32;
+
+        match sample_weight {
+            Some(w) => {
+                for i in 0..len {
+                    let yi = y[i];
+                    let yhi = yhat[i];
+                    let wi = w[i];
+                    let exp1 = (term1 * yhi).exp();
+                    let exp2 = (term2 * yhi).exp();
+                    let exp1_32 = exp1 as f32;
+                    let exp2_32 = exp2 as f32;
+                    let y32 = yi as f32;
+                    let w32 = wi as f32;
+
+                    grad[i] = (exp2_32 - y32 * exp1_32) * w32;
+                    h[i] = (t2_32 * exp2_32 - t1_32 * y32 * exp1_32) * w32;
+                    loss[i] = (wi * (-yi * exp1 / term1 + exp2 / term2)) as f32;
+                }
+            }
+            None => {
+                for i in 0..len {
+                    let yi = y[i];
+                    let yhi = yhat[i];
+                    let exp1 = (term1 * yhi).exp();
+                    let exp2 = (term2 * yhi).exp();
+                    let exp1_32 = exp1 as f32;
+                    let exp2_32 = exp2 as f32;
+                    let y32 = yi as f32;
+
+                    grad[i] = exp2_32 - y32 * exp1_32;
+                    h[i] = t2_32 * exp2_32 - t1_32 * y32 * exp1_32;
+                    loss[i] = (-yi * exp1 / term1 + exp2 / term2) as f32;
+                }
+            }
+        }
+    }
+
     fn requires_batch_evaluation(&self) -> bool {
         false
     }

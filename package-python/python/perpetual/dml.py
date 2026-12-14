@@ -123,7 +123,7 @@ class DMLEstimator:
         x_arr = np.asarray(X, dtype=float, order="F")
         self._n_features = x_arr.shape[1]
         self.learner.fit(
-            x_arr.ravel(),
+            x_arr.ravel(order="F"),
             x_arr.shape[0],
             x_arr.shape[1],
             np.asarray(w, dtype=float),
@@ -153,7 +153,9 @@ class DMLEstimator:
             Estimated :math:`\theta(X)` for each sample.
         """
         x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(x_arr.ravel(), x_arr.shape[0], x_arr.shape[1])
+        return self.learner.predict(
+            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
+        )
 
     def ate_inference(self) -> Dict[str, float]:
         """Compute the Average Treatment Effect (ATE) and statistical inference.

@@ -131,14 +131,15 @@ class PolicyLearner:
 
         # Propensity scores
         if propensity is not None:
-            p_hat = np.asarray(propensity, dtype=float)
+            p_hat = np.ascontiguousarray(propensity, dtype=float)
         else:
             prop_model = PerpetualBooster(
                 budget=self.propensity_budget, objective="LogLoss", **self._kwargs
             )
             prop_model.fit(X_arr, w_arr)
-            log_odds = prop_model.predict(X_arr)
-            p_hat = 1.0 / (1.0 + np.exp(-log_odds))
+            p_hat = np.ascontiguousarray(
+                prop_model.predict_proba(X_arr)[:, 1], dtype=float
+            )
 
         # Baseline outcome models for AIPW
         m1 = None

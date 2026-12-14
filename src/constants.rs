@@ -11,6 +11,9 @@ pub const N_NODES_ALLOC_MIN: usize = 100;
 pub const N_NODES_ALLOC_MAX: usize = 10000;
 /// Default iteration limit.
 pub const ITER_LIMIT: usize = 1000;
+/// Exclusive upper bound of the `budget` parameter. The loss decrement target derived from the
+/// budget (see `PerpetualBooster::fit_trees`) is not positive for larger values.
+pub const MAX_BUDGET: f32 = 5.0;
 /// Threshold for generalization capability.
 pub const GENERALIZATION_THRESHOLD: f32 = 1.0;
 /// Relaxed threshold for generalization capability.

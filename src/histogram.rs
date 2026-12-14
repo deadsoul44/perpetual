@@ -923,24 +923,24 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         println!("feature_data:");
-        println!("{:?}", &data.get_col(col));
+        println!("{:?}", data.get_col(col));
         println!("feature_data_bin_indices:");
-        println!("{:?}", &bdata.get_col(col));
+        println!("{:?}", bdata.get_col(col));
         println!("data_indices:");
-        println!("{:?}", &bdata.index);
+        println!("{:?}", bdata.index);
         println!("cuts:");
-        println!("{:?}", &b.cuts.get_col(col));
+        println!("{:?}", b.cuts.get_col(col));
         f.sort();
         f.dedup();
         println!("f:");
-        println!("{:?}", &f);
-        println!("{:?}", &f.len());
-        println!("{:?}", &hist_feat.data.len());
+        println!("{:?}", f);
+        println!("{:?}", f.len());
+        println!("{:?}", hist_feat.data.len());
         assert_eq!(f.len() + 1, hist_feat.data.len());
         println!("b.cuts:");
-        println!("{:?}", &b.cuts);
+        println!("{:?}", b.cuts);
         println!("b.nunique:");
-        println!("{:?}", &b.nunique);
+        println!("{:?}", b.nunique);
     }
 
     #[test]
@@ -979,19 +979,19 @@ mod tests {
         println!("histogram:");
         println!("{:?}", hist_init.data.get(col).unwrap());
         println!("feature_data:");
-        println!("{:?}", &data.get_col(col));
+        println!("{:?}", data.get_col(col));
         println!("feature_data_bin_indices:");
-        println!("{:?}", &bdata.get_col(col));
+        println!("{:?}", bdata.get_col(col));
         println!("data_indices:");
-        println!("{:?}", &bdata.index);
+        println!("{:?}", bdata.index);
         println!("cuts:");
-        println!("{:?}", &b.cuts.get_col(col));
+        println!("{:?}", b.cuts.get_col(col));
         f.sort();
         f.dedup();
         println!("f:");
-        println!("{:?}", &f);
-        println!("{:?}", &f.len());
-        println!("{:?}", &hist_init.data.get(col).unwrap().data.len());
+        println!("{:?}", f);
+        println!("{:?}", f.len());
+        println!("{:?}", hist_init.data.get(col).unwrap().data.len());
         assert_eq!(f.len() + 1, hist_init.data.get(col).unwrap().data.len());
     }
 
@@ -1050,12 +1050,12 @@ mod tests {
         println!("histogram:");
         println!("{:?}", unsafe { hist_init.data.get_unchecked(col) });
         println!("cuts:");
-        println!("{:?}", &b.cuts.get_col(col));
+        println!("{:?}", b.cuts.get_col(col));
         f.sort();
         f.dedup();
         println!("f:");
-        println!("{:?}", &f);
-        println!("{:?}", &f.len());
+        println!("{:?}", f);
+        println!("{:?}", f.len());
         println!("{:?}", unsafe { hist_init.data.get_unchecked(col) }.data.len());
         assert_eq!(f.len() + 1, unsafe { hist_init.data.get_unchecked(col) }.data.len());
     }

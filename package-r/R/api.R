@@ -114,27 +114,34 @@ predict.PerpetualBooster <- function(object, newdata, type = c("class", "prob", 
   flat_data <- as.vector(newdata)
   rows <- nrow(newdata)
   cols <- ncol(newdata)
-  
-  raw_preds <- .Call("PerpetualBooster_predict", object$.ptr, flat_data, as.integer(rows), as.integer(cols), PACKAGE = "perpetual")
-  
-  classes <- attr(object, "classes")
-  objective <- attr(object, "objective")
-  
-  if (type == "raw") {
-    return(raw_preds)
-  }
-  
+
   if (type == "contribution") {
     contribs <- .Call("PerpetualBooster_predict_contributions", object$.ptr, flat_data, as.integer(rows), as.integer(cols), method, PACKAGE = "perpetual")
-    contrib_mat <- matrix(contribs, nrow = rows, ncol = cols + 1, byrow = FALSE)
+    contrib_mat <- matrix(contribs, nrow = rows, ncol = cols + 1, byrow = TRUE)
     return(contrib_mat)
   }
-  
+
   if (type == "interval") {
     intervals <- .Call("PerpetualBooster_predict_intervals", object$.ptr, flat_data, as.integer(rows), as.integer(cols), PACKAGE = "perpetual")
     return(intervals)
   }
-  
+
+  classes <- attr(object, "classes")
+  objective <- attr(object, "objective")
+
+  if (!is.null(classes) && length(classes) > 2 && type == "prob") {
+    n_classes <- length(classes)
+    probs_flat <- .Call("PerpetualBooster_predict_proba", object$.ptr, flat_data, as.integer(rows), as.integer(cols), PACKAGE = "perpetual")
+    probs <- matrix(probs_flat, nrow = rows, ncol = n_classes, byrow = TRUE)
+    return(probs)
+  }
+
+  raw_preds <- .Call("PerpetualBooster_predict", object$.ptr, flat_data, as.integer(rows), as.integer(cols), PACKAGE = "perpetual")
+
+  if (type == "raw") {
+    return(raw_preds)
+  }
+
   if (is.null(classes) || length(classes) == 0) {
     if (type == "prob") {
       probs <- 1 / (1 + exp(-raw_preds))
@@ -143,7 +150,7 @@ predict.PerpetualBooster <- function(object, newdata, type = c("class", "prob", 
       return(raw_preds)
     }
   }
-  
+
   if (length(classes) <= 2) {
     if (length(classes) == 2 && !is.null(objective) && objective == "LogLoss") {
       probs <- 1 / (1 + exp(-raw_preds))
@@ -157,17 +164,9 @@ predict.PerpetualBooster <- function(object, newdata, type = c("class", "prob", 
     }
   } else {
     n_classes <- length(classes)
-    if (type == "prob") {
-      probs_flat <- .Call("PerpetualBooster_predict_proba", object$.ptr, flat_data, as.integer(rows), as.integer(cols), PACKAGE = "perpetual")
-      probs <- matrix(probs_flat, nrow = rows, ncol = n_classes, byrow = FALSE)
-      row_sums <- rowSums(probs)
-      probs <- probs / row_sums
-      return(probs)
-    } else {
-      preds_mat <- matrix(raw_preds, nrow = rows, ncol = n_classes, byrow = FALSE)
-      max_idx <- max.col(preds_mat, ties.method = "first")
-      return(classes[max_idx])
-    }
+    preds_mat <- matrix(raw_preds, nrow = rows, ncol = n_classes, byrow = FALSE)
+    max_idx <- max.col(preds_mat, ties.method = "first")
+    return(classes[max_idx])
   }
 }
 

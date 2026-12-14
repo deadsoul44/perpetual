@@ -15,9 +15,13 @@ pub struct AdaptiveHuberLoss {
 #[inline]
 fn adaptive_delta(y: &[f64], yhat: &[f64], alpha: f64) -> f64 {
     let n = y.len();
+    if n == 0 {
+        return 0.0;
+    }
     let mut abs_res: Vec<f64> = y.iter().zip(yhat).map(|(&yi, &yh)| (yi - yh).abs()).collect();
     abs_res.sort_by(|a, b| a.total_cmp(b));
-    abs_res[((n as f64) * alpha).floor() as usize % n]
+    let idx = (((n as f64) * alpha).floor().max(0.0) as usize).min(n - 1);
+    abs_res[idx]
 }
 
 impl ObjectiveFunction for AdaptiveHuberLoss {
@@ -161,6 +165,61 @@ impl ObjectiveFunction for AdaptiveHuberLoss {
         (g, Some(h), l)
     }
 
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let delta = adaptive_delta(y, yhat, self.quantile.unwrap_or(0.5));
+        let delta32 = delta as f32;
+        let n = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; n]);
+        if h.len() != n {
+            h.resize(n, 0.0);
+        }
+
+        match sample_weight {
+            Some(weights) => {
+                for i in 0..n {
+                    let r = yhat[i] - y[i];
+                    let ar = r.abs();
+                    let diff = r as f32;
+                    let w = weights[i] as f32;
+                    if ar <= delta {
+                        grad[i] = diff * w;
+                        h[i] = w;
+                        loss[i] = (0.5 * r * r * weights[i]) as f32;
+                    } else {
+                        grad[i] = delta32 * diff.signum() * w;
+                        h[i] = 0.0;
+                        loss[i] = (delta * (ar - 0.5 * delta) * weights[i]) as f32;
+                    }
+                }
+            }
+            None => {
+                for i in 0..n {
+                    let r = yhat[i] - y[i];
+                    let ar = r.abs();
+                    let diff = r as f32;
+                    if ar <= delta {
+                        grad[i] = diff;
+                        h[i] = 1.0;
+                        loss[i] = (0.5 * r * r) as f32;
+                    } else {
+                        grad[i] = delta32 * diff.signum();
+                        h[i] = 0.0;
+                        loss[i] = (delta * (ar - 0.5 * delta)) as f32;
+                    }
+                }
+            }
+        }
+    }
+
     fn requires_batch_evaluation(&self) -> bool {
         false
     }
@@ -215,6 +274,8 @@ mod tests {
         assert!((adaptive_delta(&y, &yhat, 0.5) - 0.3).abs() < 1e-6);
         // alpha=0.9 -> index = floor(5 * 0.9) = 4. abs_res[4] = 0.5
         assert!((adaptive_delta(&y, &yhat, 0.9) - 0.5).abs() < 1e-6);
+        // alpha=1.0 -> must clamp to last element (0.5), not wrap around to 0.1
+        assert!((adaptive_delta(&y, &yhat, 1.0) - 0.5).abs() < 1e-6);
     }
 
     #[test]

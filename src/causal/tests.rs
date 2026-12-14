@@ -507,4 +507,65 @@ mod causal_tests {
         let (grad, _) = obj.gradient(&y, &yhat, None, None);
         assert!(grad.iter().all(|g| g.is_finite()), "Gradients must be finite");
     }
+
+    #[test]
+    fn test_dml_estimator_orthogonal_se_nonzero_for_constant_effect() {
+        use crate::causal::dml::DMLEstimator;
+
+        let n = 400;
+        let mut x_data = Vec::with_capacity(n * 2);
+        let mut w = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut state: u64 = 12345;
+        let mut next_u = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let x0: Vec<f64> = (0..n).map(|_| 2.0 * next_u() - 1.0).collect();
+        let x1: Vec<f64> = (0..n).map(|_| 2.0 * next_u() - 1.0).collect();
+        x_data.extend_from_slice(&x0);
+        x_data.extend_from_slice(&x1);
+        for i in 0..n {
+            let wi = 0.5 * x0[i] + (2.0 * next_u() - 1.0);
+            let eps = 2.0 * next_u() - 1.0; // outcome noise
+            let yi = 2.0 * wi + x1[i] + eps;
+            w.push(wi);
+            y.push(yi);
+        }
+        let matrix = Matrix::new(&x_data, n, 2);
+        let mut dml = DMLEstimator::new(
+            0.3,
+            3,
+            0.01,
+            255,
+            Some(1),
+            None,
+            None,
+            false,
+            f64::NAN,
+            true,
+            false,
+            Default::default(),
+            crate::booster::config::MissingNodeTreatment::None,
+            0,
+            42,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        dml.fit(&matrix, &w, &y).unwrap();
+        assert!((dml.ate - 2.0).abs() < 0.25, "ATE should be near 2.0, got {}", dml.ate);
+        assert!(dml.ate_se > 0.01, "Orthogonal SE must reflect residual noise, got {}", dml.ate_se);
+        assert!(
+            dml.ate_ci_lower < 2.0 && 2.0 < dml.ate_ci_upper,
+            "95% CI [{}, {}] should cover true ATE 2.0",
+            dml.ate_ci_lower,
+            dml.ate_ci_upper
+        );
+    }
 }

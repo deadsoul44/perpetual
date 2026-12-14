@@ -48,10 +48,10 @@ impl ObjectiveFunction for QuantileLoss {
         let quantile = self.quantile.unwrap() as f32;
         let len = y.len();
         let mut g = Vec::with_capacity(len);
-        let mut h = Vec::with_capacity(len);
 
         match sample_weight {
             Some(weights) => {
+                let mut h = Vec::with_capacity(len);
                 for i in 0..len {
                     let diff = (yhat[i] - y[i]) as f32;
                     let w = weights[i] as f32;
@@ -164,6 +164,54 @@ impl ObjectiveFunction for QuantileLoss {
                     }
                 }
                 (g, None, l)
+            }
+        }
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let q = self.quantile.unwrap();
+        let q32 = q as f32;
+        let len = y.len();
+        match sample_weight {
+            Some(weights) => {
+                let h = hess.get_or_insert_with(|| vec![0.0; len]);
+                if h.len() != len {
+                    h.resize(len, 0.0);
+                }
+                for i in 0..len {
+                    let diff = yhat[i] - y[i];
+                    let w = weights[i] as f32;
+                    if diff >= 0.0 {
+                        grad[i] = (1.0 - q32) * w;
+                        loss[i] = ((1.0 - q) * diff * weights[i]) as f32;
+                    } else {
+                        grad[i] = -q32 * w;
+                        loss[i] = (-q * diff * weights[i]) as f32;
+                    }
+                    h[i] = w;
+                }
+            }
+            None => {
+                *hess = None;
+                for i in 0..len {
+                    let diff = yhat[i] - y[i];
+                    if diff >= 0.0 {
+                        grad[i] = 1.0 - q32;
+                        loss[i] = ((1.0 - q) * diff) as f32;
+                    } else {
+                        grad[i] = -q32;
+                        loss[i] = (-q * diff) as f32;
+                    }
+                }
             }
         }
     }

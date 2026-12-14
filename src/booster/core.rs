@@ -6,8 +6,8 @@ use crate::bin::Bin;
 use crate::binning::{bin_columnar_matrix, bin_matrix};
 use crate::booster::config::*;
 use crate::constants::{
-    FREE_MEM_ALLOC_FACTOR, GENERALIZATION_THRESHOLD_RELAXED, ITER_LIMIT, MIN_COL_AMOUNT, N_NODES_ALLOC_MAX,
-    N_NODES_ALLOC_MIN, STOPPING_ROUNDS,
+    FREE_MEM_ALLOC_FACTOR, GENERALIZATION_THRESHOLD_RELAXED, ITER_LIMIT, MAX_BUDGET, MIN_COL_AMOUNT,
+    N_NODES_ALLOC_MAX, N_NODES_ALLOC_MIN, STOPPING_ROUNDS,
 };
 use crate::constraints::ConstraintMap;
 use crate::data::{ColumnarMatrix, Matrix};
@@ -313,7 +313,50 @@ impl PerpetualBooster {
     }
 
     /// Validate the configuration parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PerpetualError::InvalidParameter` if `budget` is not a finite number in
+    /// `(0, 5)` (the stopping criterion derived from the budget is only defined there) or
+    /// if `max_bin` is zero.
     pub fn validate_parameters(&self) -> Result<(), PerpetualError> {
+        let budget = self.cfg.budget;
+        if !budget.is_finite() || budget <= 0.0 || budget >= MAX_BUDGET {
+            return Err(PerpetualError::InvalidParameter(
+                "budget".to_string(),
+                format!("a finite number greater than 0 and less than {MAX_BUDGET}"),
+                budget.to_string(),
+            ));
+        }
+        if self.cfg.max_bin == 0 {
+            return Err(PerpetualError::InvalidParameter(
+                "max_bin".to_string(),
+                "at least 1".to_string(),
+                self.cfg.max_bin.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate that the targets and sample weights match the number of rows in the data.
+    fn validate_inputs(rows: usize, y: &[f64], sample_weight: Option<&[f64]>) -> Result<(), PerpetualError> {
+        let expected = || format!("{rows} values, one per row of the data");
+        if y.len() != rows {
+            return Err(PerpetualError::InvalidParameter(
+                "y".to_string(),
+                expected(),
+                format!("{} values", y.len()),
+            ));
+        }
+        if let Some(w) = sample_weight
+            && w.len() != rows
+        {
+            return Err(PerpetualError::InvalidParameter(
+                "sample_weight".to_string(),
+                expected(),
+                format!("{} values", w.len()),
+            ));
+        }
         Ok(())
     }
 
@@ -359,6 +402,7 @@ impl PerpetualBooster {
                 self.cfg.terminate_missing_features.clone(),
                 self.cfg.missing_node_treatment,
                 self.cfg.force_children_to_bound_parent,
+                self.cfg.interaction_constraints.clone(),
             );
             self.fit_trees(data, y, &splitter, sample_weight, group)?;
         } else {
@@ -409,6 +453,7 @@ impl PerpetualBooster {
                 self.cfg.terminate_missing_features.clone(),
                 self.cfg.missing_node_treatment,
                 self.cfg.force_children_to_bound_parent,
+                self.cfg.interaction_constraints.clone(),
             );
             self.fit_trees_columnar(data, y, &splitter, sample_weight, group)?;
         } else {
@@ -432,6 +477,9 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.validate_parameters()?;
+        Self::validate_inputs(data.rows, y, sample_weight)?;
+
         // initialize trees
         let start = Instant::now();
 
@@ -565,14 +613,16 @@ impl PerpetualBooster {
                 let n = (FREE_MEM_ALLOC_FACTOR * (usable_memory / mem_hist)) as usize;
 
                 // Double-capping: memory-limit based vs data-rows based
+                let min_nodes = if splitter.get_create_missing_branch() { 4 } else { 3 };
                 let data_rows_cap = (data.rows * 2).max(N_NODES_ALLOC_MIN);
-                n.max(3).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
+                n.max(min_nodes).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
             }
             None => {
                 let actual_available = (mem_available - base_memory_bytes).max(0.0);
                 let n = (FREE_MEM_ALLOC_FACTOR * (actual_available / mem_hist)) as usize;
+                let min_nodes = if splitter.get_create_missing_branch() { 4 } else { 3 };
                 let data_rows_cap = (data.rows * 2).max(N_NODES_ALLOC_MIN);
-                n.max(3).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
+                n.max(min_nodes).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
             }
         };
         let mut hist_arena = pool.install(|| {
@@ -780,6 +830,9 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.validate_parameters()?;
+        Self::validate_inputs(data.rows, y, sample_weight)?;
+
         let start = Instant::now();
         let objective_fn = &self.cfg.objective;
 
@@ -898,14 +951,16 @@ impl PerpetualBooster {
                 let n = (FREE_MEM_ALLOC_FACTOR * (usable_memory / mem_hist)) as usize;
 
                 // Double-capping: memory-limit based vs data-rows based
+                let min_nodes = if splitter.get_create_missing_branch() { 4 } else { 3 };
                 let data_rows_cap = (data.rows * 2).max(N_NODES_ALLOC_MIN);
-                n.max(3).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
+                n.max(min_nodes).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
             }
             None => {
                 let actual_available = (mem_available - base_memory_bytes).max(0.0);
                 let n = (FREE_MEM_ALLOC_FACTOR * (actual_available / mem_hist)) as usize;
+                let min_nodes = if splitter.get_create_missing_branch() { 4 } else { 3 };
                 let data_rows_cap = (data.rows * 2).max(N_NODES_ALLOC_MIN);
-                n.max(3).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
+                n.max(min_nodes).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
             }
         };
 
@@ -1905,6 +1960,79 @@ mod perpetual_booster_test {
         let data = Matrix::new(&[1.0, 2.0, 3.0, 4.0], 2, 2);
         let y = vec![1.0, 2.0];
         booster.fit(&data, &y, None, None).unwrap();
+    }
+
+    /// Deterministic uniform [0, 1) generator, keeps the tests below independent of the `rand` API.
+    fn lcg(state: &mut u64) -> f64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    #[test]
+    fn test_monotone_constraint_holds_for_splits_on_unconstrained_features() {
+        // The bounds that a monotonic split imposes on its children have to bind the deeper
+        // splits made on unconstrained features too, otherwise the predictions are not monotone.
+        let (n, n_cols) = (2000, 4);
+        let mut state = 42;
+        let x: Vec<f64> = (0..n * n_cols).map(|_| 6.0 * lcg(&mut state) - 3.0).collect();
+        let y_reg: Vec<f64> = (0..n)
+            .map(|i| x[i] + (3.0 * x[n + i]).sin() + x[2 * n + i] * x[3 * n + i] + 0.5 * (lcg(&mut state) - 0.5))
+            .collect();
+        let y_bin: Vec<f64> = y_reg.iter().map(|&v| if v > 0.0 { 1.0 } else { 0.0 }).collect();
+        let data = Matrix::new(&x, n, n_cols);
+
+        // Squared loss has a constant hessian, log loss a variable one.
+        for (name, objective, y) in [
+            ("squared loss", Objective::SquaredLoss, &y_reg),
+            ("log loss", Objective::LogLoss, &y_bin),
+        ] {
+            for constraint in [Constraint::Positive, Constraint::Negative] {
+                let mut booster = PerpetualBooster::default()
+                    .set_objective(objective.clone())
+                    .set_budget(1.0)
+                    .set_monotone_constraints(Some(ConstraintMap::from([(0, constraint)])));
+                booster.fit(&data, y, None, None).unwrap();
+
+                let sign = if matches!(constraint, Constraint::Positive) { 1.0 } else { -1.0 };
+                let grid: Vec<f64> = (0..41).map(|i| -3.0 + 0.15 * i as f64).collect();
+                for _ in 0..100 {
+                    let mut probe = grid.clone();
+                    for _ in 1..n_cols {
+                        probe.extend(std::iter::repeat_n(6.0 * lcg(&mut state) - 3.0, grid.len()));
+                    }
+                    let preds = booster.predict(&Matrix::new(&probe, grid.len(), n_cols), false);
+                    assert!(
+                        preds.windows(2).all(|w| sign * (w[1] - w[0]) >= -1e-9),
+                        "{constraint:?} constraint violated for {name}: {preds:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_fit_rejects_mismatched_input_lengths() {
+        let data = Matrix::new(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2);
+        let mut booster = PerpetualBooster::default().set_objective(Objective::SquaredLoss);
+        assert!(booster.fit(&data, &[1.0, 2.0], None, None).is_err());
+        assert!(booster.fit(&data, &[1.0, 2.0, 3.0, 4.0], None, None).is_err());
+        assert!(booster.fit(&data, &[1.0, 2.0, 3.0], Some(&[1.0, 1.0]), None).is_err());
+    }
+
+    #[test]
+    fn test_fit_rejects_invalid_budget_and_max_bin() {
+        let data = Matrix::new(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 3, 2);
+        let y = [1.0, 2.0, 3.0];
+        for budget in [0.0, -1.0, 5.0, 10.0, f32::NAN, f32::INFINITY] {
+            let mut booster = PerpetualBooster::default()
+                .set_objective(Objective::SquaredLoss)
+                .set_budget(budget);
+            assert!(booster.fit(&data, &y, None, None).is_err(), "budget {budget}");
+        }
+        let mut booster = PerpetualBooster::default()
+            .set_objective(Objective::SquaredLoss)
+            .set_max_bin(0);
+        assert!(booster.fit(&data, &y, None, None).is_err());
     }
 
     #[test]

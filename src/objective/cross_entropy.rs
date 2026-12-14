@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 /// Conceptually identical to LogLoss (binary classification), but allows target `y` in `[0, 1]`.
 pub struct CrossEntropyLoss {}
 
+#[inline]
+fn stable_ce_loss(y: f64, yhat: f64) -> f64 {
+    yhat.max(0.0) - y * yhat + (-yhat.abs()).exp().ln_1p()
+}
+
 impl ObjectiveFunction for CrossEntropyLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
@@ -16,19 +21,12 @@ impl ObjectiveFunction for CrossEntropyLoss {
                 .iter()
                 .zip(yhat)
                 .zip(sample_weight)
-                .map(|((y_, yhat_), w_)| {
-                    let p = 1.0 / (1.0 + (-*yhat_).exp());
-                    let l = -(*y_ * p.ln() + (1.0 - *y_) * (1.0 - p).ln());
-                    (l * *w_) as f32
-                })
+                .map(|((y_, yhat_), w_)| (stable_ce_loss(*y_, *yhat_) * *w_) as f32)
                 .collect(),
             None => y
                 .iter()
                 .zip(yhat)
-                .map(|(y_, yhat_)| {
-                    let p = 1.0 / (1.0 + (-*yhat_).exp());
-                    -(*y_ * p.ln() + (1.0 - *y_) * (1.0 - p).ln()) as f32
-                })
+                .map(|(y_, yhat_)| stable_ce_loss(*y_, *yhat_) as f32)
                 .collect(),
         }
     }
@@ -127,9 +125,7 @@ impl ObjectiveFunction for CrossEntropyLoss {
                     g.push((p - y_val) * w_val);
                     h.push(p * (1.0 - p) * w_val);
 
-                    let y64 = y[i];
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    l.push((-(y64 * p64.ln() + (1.0 - y64) * (1.0 - p64).ln()) * w[i]) as f32);
+                    l.push((stable_ce_loss(y[i], yhat[i]) * w[i]) as f32);
                 }
             }
             None => {
@@ -141,9 +137,7 @@ impl ObjectiveFunction for CrossEntropyLoss {
                     g.push(p - y_val);
                     h.push(p * (1.0 - p));
 
-                    let y64 = y[i];
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    l.push(-(y64 * p64.ln() + (1.0 - y64) * (1.0 - p64).ln()) as f32);
+                    l.push(stable_ce_loss(y[i], yhat[i]) as f32);
                 }
             }
         }
@@ -173,9 +167,7 @@ impl ObjectiveFunction for CrossEntropyLoss {
                     grad[i] = (p - y_val) * w_val;
                     h[i] = p * (1.0 - p) * w_val;
 
-                    let y64 = y[i];
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    loss[i] = (-(y64 * p64.ln() + (1.0 - y64) * (1.0 - p64).ln()) * w[i]) as f32;
+                    loss[i] = (stable_ce_loss(y[i], yhat[i]) * w[i]) as f32;
                 }
             }
             None => {
@@ -187,9 +179,7 @@ impl ObjectiveFunction for CrossEntropyLoss {
                     grad[i] = p - y_val;
                     h[i] = p * (1.0 - p);
 
-                    let y64 = y[i];
-                    let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
-                    loss[i] = -(y64 * p64.ln() + (1.0 - y64) * (1.0 - p64).ln()) as f32;
+                    loss[i] = stable_ce_loss(y[i], yhat[i]) as f32;
                 }
             }
         }
@@ -203,8 +193,7 @@ impl ObjectiveFunction for CrossEntropyLoss {
 impl CrossEntropyLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        let p = 1.0 / (1.0 + (-yhat).exp());
-        let l = -(y * p.ln() + (1.0 - y) * (1.0 - p).ln());
+        let l = stable_ce_loss(y, yhat);
         match sample_weight {
             Some(w) => (l * w) as f32,
             None => l as f32,

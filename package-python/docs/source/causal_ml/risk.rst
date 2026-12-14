@@ -20,8 +20,11 @@ The :class:`risk.PerpetualRiskEngine` automates this process by analyzing the fe
    # model is a fitted PerpetualBooster
    engine = PerpetualRiskEngine(model)
    
-   # threshold for approval (e.g., probability of default < 0.2)
-   reasons = engine.generate_reason_codes(X_applicants, threshold=0.2)
+   # threshold for approval (e.g., probability of default < 0.2), so applicants
+   # whose score is *higher* than the threshold are rejected
+   reasons = engine.generate_reason_codes(
+       X_applicants, threshold=0.2, rejection_direction="higher"
+   )
    
    # reasons[i] contains top N negative contributors for rejected applicants
 

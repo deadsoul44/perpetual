@@ -40,7 +40,7 @@ pub fn quantile_loss(y: &[f64], yhat: &[f64], sample_weight: &[f64], alpha: Opti
             w_sum += *w_;
             let _alpha = alpha.unwrap() as f64;
             let s = *y_ - *yhat_;
-            let l = if s >= 0.0 { _alpha * s } else { (1.0 - _alpha) * s };
+            let l = if s >= 0.0 { _alpha * s } else { (_alpha - 1.0) * s };
             l * *w_
         })
         .sum::<f64>();
@@ -85,27 +85,28 @@ mod tests {
         let yhat = vec![1.5, 2.5, 2.5, 3.5];
         let w = vec![1.0; 4];
         let loss = quantile_loss(&y, &yhat, &w, Some(0.5));
-        assert!(loss.is_finite());
-        // median quantile: symmetric penalty
-        assert!((loss - 0.0).abs() < 1.0); // sanity check
+        // Every residual is +-0.5 and the median penalty is symmetric: 0.5 * 0.5.
+        assert!((loss - 0.25).abs() < 1e-12);
     }
 
     #[test]
     fn test_quantile_loss_low_alpha() {
         let y = vec![1.0, 2.0, 3.0];
-        let yhat = vec![2.0, 3.0, 4.0]; // all over-predicted
+        let yhat = vec![2.0, 3.0, 4.0]; // all over-predicted by 1
         let w = vec![1.0; 3];
         let loss = quantile_loss(&y, &yhat, &w, Some(0.1));
-        assert!(loss.is_finite());
+        // Over-prediction is penalised with (1 - alpha), alpha is an f32.
+        assert!((loss - 0.9).abs() < 1e-6);
     }
 
     #[test]
     fn test_quantile_loss_high_alpha() {
         let y = vec![1.0, 2.0, 3.0];
-        let yhat = vec![0.0, 1.0, 2.0]; // all under-predicted
+        let yhat = vec![0.0, 1.0, 2.0]; // all under-predicted by 1
         let w = vec![1.0; 3];
         let loss = quantile_loss(&y, &yhat, &w, Some(0.9));
-        assert!(loss.is_finite());
+        // Under-prediction is penalised with alpha, alpha is an f32.
+        assert!((loss - 0.9).abs() < 1e-6);
     }
 
     #[test]
@@ -114,7 +115,7 @@ mod tests {
         let yhat = vec![1.5, 2.5, 2.5];
         let w = vec![2.0, 1.0, 3.0];
         let loss = quantile_loss(&y, &yhat, &w, Some(0.5));
-        assert!(loss.is_finite());
+        assert!((loss - 0.25).abs() < 1e-12);
     }
 
     #[test]

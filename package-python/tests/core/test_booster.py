@@ -212,8 +212,10 @@ def test_get_node_list(X_y):
     )
 
 
-test_args = itertools.product(
-    [True, False], ["Weight", "Cover", "Gain", "TotalGain", "TotalCover"]
+test_args = list(
+    itertools.product(
+        [True, False], ["Weight", "Cover", "Gain", "TotalGain", "TotalCover"]
+    )
 )
 
 

@@ -84,18 +84,13 @@ impl ObjectiveFunction for BrierLoss {
 
                     // Sigmoid in f32
                     let p = 1.0 / (1.0 + (-yhat_val).exp());
-                    // Grad Brier Score: d/dyhat (y - p)^2 = 2(p - y) * p * (1 - p)
-                    // We can drop the constant 2, learning rate easily compensates,
-                    // But for exact metric match, let's keep it.
-                    // Let's drop it to match usual semantics of loss = g, but actual implementations
-                    // of custom objectives often keep constants. We'll use the exact derivative.
-                    g.push(2.0 * (p - y_val) * p * (1.0 - p) * w_val);
-                    // Hessian Brier Score
-                    // H = d/dyhat [ 2(p - y) * p * (1 - p) ]
-                    //   = d/dyhat [ 2p^2 - 2p^3 - 2yp + 2yp^2 ]
-                    //   = 2 * p * (1 - p) * (2p - 3p^2 - y + 2yp)  (there is a better factorization)
-                    //   = 2 * p * (1 - p) * [ (p - y)*(1 - 2p) + p*(1 - p) ]
-                    h.push(2.0 * p * (1.0 - p) * ((p - y_val) * (1.0 - 2.0 * p) + p * (1.0 - p)) * w_val);
+                    let dp = p * (1.0 - p);
+                    // Grad Brier Score: d/df (y - p)^2 = 2(p - y) * p(1 - p)
+                    g.push(2.0 * (p - y_val) * dp * w_val);
+                    // Gauss-Newton / Fisher Information Hessian: 2 * (dp/df)^2 = 2 * [p(1 - p)]^2.
+                    // The exact second derivative of Brier score is non-convex (negative for
+                    // confidently misclassified samples), which destabilizes Newton updates.
+                    h.push(2.0 * dp * dp * w_val);
                 }
                 (g, Some(h))
             }
@@ -106,9 +101,10 @@ impl ObjectiveFunction for BrierLoss {
 
                     // Sigmoid in f32
                     let p = 1.0 / (1.0 + (-yhat_val).exp());
+                    let dp = p * (1.0 - p);
 
-                    g.push(2.0 * (p - y_val) * p * (1.0 - p));
-                    h.push(2.0 * p * (1.0 - p) * ((p - y_val) * (1.0 - 2.0 * p) + p * (1.0 - p)));
+                    g.push(2.0 * (p - y_val) * dp);
+                    h.push(2.0 * dp * dp);
                 }
                 (g, Some(h))
             }
@@ -138,8 +134,9 @@ impl ObjectiveFunction for BrierLoss {
                     let yhat_val = yhat[i] as f32;
                     let w_val = w[i] as f32;
                     let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
-                    g.push(2.0 * (p - y_val) * p * (1.0 - p) * w_val);
-                    h.push(2.0 * p * (1.0 - p) * ((p - y_val) * (1.0 - 2.0 * p) + p * (1.0 - p)) * w_val);
+                    let dp = p * (1.0 - p);
+                    g.push(2.0 * (p - y_val) * dp * w_val);
+                    h.push(2.0 * dp * dp * w_val);
 
                     let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
                     l.push(((y[i] - p64).powi(2) * w[i]) as f32);
@@ -150,8 +147,9 @@ impl ObjectiveFunction for BrierLoss {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
                     let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
-                    g.push(2.0 * (p - y_val) * p * (1.0 - p));
-                    h.push(2.0 * p * (1.0 - p) * ((p - y_val) * (1.0 - 2.0 * p) + p * (1.0 - p)));
+                    let dp = p * (1.0 - p);
+                    g.push(2.0 * (p - y_val) * dp);
+                    h.push(2.0 * dp * dp);
 
                     let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
                     l.push((y[i] - p64).powi(2) as f32);
@@ -180,8 +178,9 @@ impl ObjectiveFunction for BrierLoss {
                     let yhat_val = yhat[i] as f32;
                     let w_val = w[i] as f32;
                     let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
-                    grad[i] = 2.0 * (p - y_val) * p * (1.0 - p) * w_val;
-                    h[i] = 2.0 * p * (1.0 - p) * ((p - y_val) * (1.0 - 2.0 * p) + p * (1.0 - p)) * w_val;
+                    let dp = p * (1.0 - p);
+                    grad[i] = 2.0 * (p - y_val) * dp * w_val;
+                    h[i] = 2.0 * dp * dp * w_val;
                     let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
                     loss[i] = ((y[i] - p64).powi(2) * w[i]) as f32;
                 }
@@ -191,8 +190,9 @@ impl ObjectiveFunction for BrierLoss {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
                     let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
-                    grad[i] = 2.0 * (p - y_val) * p * (1.0 - p);
-                    h[i] = 2.0 * p * (1.0 - p) * ((p - y_val) * (1.0 - 2.0 * p) + p * (1.0 - p));
+                    let dp = p * (1.0 - p);
+                    grad[i] = 2.0 * (p - y_val) * dp;
+                    h[i] = 2.0 * dp * dp;
                     let p64 = 1.0_f64 / (1.0 + (-yhat[i]).exp());
                     loss[i] = (y[i] - p64).powi(2) as f32;
                 }
@@ -271,9 +271,13 @@ mod tests {
         // Grad: 2(p-y)p(1-p) = 2(0.5-1.0)*0.5*0.5 = 2*(-0.5)*0.25 = -0.25
         // Grad2: 2(0.5-0.0)*0.5*0.5 = 2*0.5*0.25 = 0.25
         assert_eq!(g, vec![-0.25, 0.25]);
-        // Hess: 2p(1-p)[(p-y)(1-2p) + p(1-p)]
-        // Since 1-2p = 0, Hess = 2p(1-p)[0 + p(1-p)] = 2 * (0.25) * (0.25) = 0.125
+        // Gauss-Newton Hessian: 2 * [p(1 - p)]^2 = 2 * 0.25^2 = 0.125
         assert_eq!(h, vec![0.125, 0.125]);
+
+        // Confidently misclassified points must still yield strictly positive Hessians
+        let (_, h_mis) = loss_fn.gradient(&[1.0, 0.0], &[-2.0, 2.0], None, None);
+        let h_mis = h_mis.unwrap();
+        assert!(h_mis[0] > 0.0 && h_mis[1] > 0.0);
     }
 
     #[test]

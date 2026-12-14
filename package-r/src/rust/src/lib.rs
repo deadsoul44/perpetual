@@ -64,7 +64,8 @@ extern "C" {
 // Helpers
 unsafe fn r_error(msg: &str) -> ! {
     let s = CString::new(msg).unwrap_or(CString::new("Unknown error").unwrap());
-    Rf_error(s.as_ptr());
+    // The message is an argument, it must never be used as the printf-style format string.
+    Rf_error(b"%s\0".as_ptr() as *const c_char, s.as_ptr());
 }
 
 macro_rules! r_safe {
@@ -159,6 +160,19 @@ pub struct PerpetualBoosterWrapper {
     classes: Vec<f64>,
 }
 
+/// The booster behind an external pointer. The pointer is NULL once the model went through
+/// `saveRDS()`/`readRDS()`, and dereferencing it would crash R.
+unsafe fn booster_ptr(ptr: SEXP) -> *mut PerpetualBoosterWrapper {
+    let booster = R_ExternalPtrAddr(ptr) as *mut PerpetualBoosterWrapper;
+    if booster.is_null() {
+        r_error(
+            "The model is no longer valid because its external pointer is NULL (e.g. after saveRDS() and readRDS()). \
+             Use perpetual_save() and perpetual_load() to store a model.",
+        );
+    }
+    booster
+}
+
 // Finalizer for the external pointer
 pub unsafe extern "C" fn finalizer(ptr: SEXP) {
     if R_ExternalPtrAddr(ptr).is_null() {
@@ -201,7 +215,7 @@ pub unsafe extern "C" fn PerpetualBooster_new(
                     obj
                 ))
                 .unwrap();
-                Rprintf(msg.as_ptr());
+                Rprintf(b"%s\0".as_ptr() as *const c_char, msg.as_ptr());
             }
         }
 
@@ -286,7 +300,7 @@ pub unsafe extern "C" fn PerpetualBooster_new(
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_fit(ptr: SEXP, flat_data: SEXP, rows: SEXP, cols: SEXP, y: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &mut *(R_ExternalPtrAddr(ptr) as *mut PerpetualBoosterWrapper);
+        let booster = &mut *booster_ptr(ptr);
 
         let rows_val = get_int(rows) as usize;
         let cols_val = get_int(cols) as usize;
@@ -409,7 +423,7 @@ pub unsafe extern "C" fn PerpetualBooster_fit(ptr: SEXP, flat_data: SEXP, rows: 
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_predict(ptr: SEXP, flat_data: SEXP, rows: SEXP, cols: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let rows_val = get_int(rows) as usize;
         let cols_val = get_int(cols) as usize;
         let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
@@ -435,7 +449,7 @@ pub unsafe extern "C" fn PerpetualBooster_predict(ptr: SEXP, flat_data: SEXP, ro
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_predict_proba(ptr: SEXP, flat_data: SEXP, rows: SEXP, cols: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let rows_val = get_int(rows) as usize;
         let cols_val = get_int(cols) as usize;
         let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
@@ -461,7 +475,7 @@ pub unsafe extern "C" fn PerpetualBooster_predict_proba(ptr: SEXP, flat_data: SE
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_save_booster(ptr: SEXP, path: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let path_str = get_str(path);
         match &booster.internal {
             Some(InternalBooster::Single(b)) => b.save_booster(&path_str).or_r_error("Failed to save single booster"),
@@ -515,7 +529,7 @@ pub unsafe extern "C" fn PerpetualBooster_load_booster(path: SEXP) -> SEXP {
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_json_dump(ptr: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let dump = match &booster.internal {
             Some(InternalBooster::Single(b)) => b.json_dump().or_r_error("Failed to dump JSON"),
             Some(InternalBooster::Multi(b)) => b.json_dump().or_r_error("Failed to dump JSON"),
@@ -535,7 +549,7 @@ pub unsafe extern "C" fn PerpetualBooster_json_dump(ptr: SEXP) -> SEXP {
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_number_of_trees(ptr: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let count = match &booster.internal {
             Some(InternalBooster::Single(b)) => b.get_prediction_trees().len() as i32,
             Some(InternalBooster::Multi(b)) => b
@@ -555,7 +569,7 @@ pub unsafe extern "C" fn PerpetualBooster_number_of_trees(ptr: SEXP) -> SEXP {
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_base_score(ptr: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let score = match &booster.internal {
             Some(InternalBooster::Single(b)) => b.base_score,
             Some(InternalBooster::Multi(b)) => b.boosters.first().map(|b_| b_.base_score).unwrap_or(f64::NAN),
@@ -577,7 +591,7 @@ pub unsafe extern "C" fn PerpetualBooster_predict_contributions(
     method: SEXP,
 ) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let rows_val = get_int(rows) as usize;
         let cols_val = get_int(cols) as usize;
         let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
@@ -627,7 +641,7 @@ pub unsafe extern "C" fn PerpetualBooster_calibrate(
     method: SEXP,
 ) -> SEXP {
     r_safe!(unsafe {
-        let booster = &mut *(R_ExternalPtrAddr(ptr) as *mut PerpetualBoosterWrapper);
+        let booster = &mut *booster_ptr(ptr);
 
         if let Some(m_str) = opt_str(method) {
             if let Ok(m) = serde_plain::from_str::<CalibrationMethod>(&m_str) {
@@ -682,7 +696,7 @@ pub unsafe extern "C" fn PerpetualBooster_predict_intervals(
     cols: SEXP,
 ) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let rows_val = get_int(rows) as usize;
         let cols_val = get_int(cols) as usize;
         let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
@@ -746,7 +760,7 @@ pub unsafe extern "C" fn PerpetualBooster_calculate_feature_importance(
     normalize: SEXP,
 ) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let method_str = get_str(method);
         let normalize_val = get_bool(normalize);
 
@@ -788,7 +802,7 @@ pub unsafe extern "C" fn PerpetualBooster_calculate_feature_importance(
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_get_classes(ptr: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let result = Rf_protect(Rf_allocVector(REALSXP, booster.classes.len() as R_xlen_t));
         let r_data = REAL(result);
         for (i, val) in booster.classes.iter().enumerate() {
@@ -802,7 +816,7 @@ pub unsafe extern "C" fn PerpetualBooster_get_classes(ptr: SEXP) -> SEXP {
 #[no_mangle]
 pub unsafe extern "C" fn PerpetualBooster_get_objective(ptr: SEXP) -> SEXP {
     r_safe!(unsafe {
-        let booster = &*(R_ExternalPtrAddr(ptr) as *const PerpetualBoosterWrapper);
+        let booster = &*booster_ptr(ptr);
         let obj_str = match &booster.config.objective {
             Objective::LogLoss => "LogLoss",
             Objective::BrierLoss => "BrierLoss",

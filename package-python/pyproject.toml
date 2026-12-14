@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "perpetual"
-version = "2.5.0"
+version = "2.6.0"
 description = "A self-generalizing gradient boosting machine that doesn't need hyperparameter optimization"
 readme = "README_PYTHON.md"
 license = "Apache-2.0"
@@ -47,6 +47,13 @@ onnx = ["onnxmltools", "onnx", "onnxruntime"]
 [tool.maturin]
 python-source = "python"
 module-name = "perpetual.perpetual"
+
+[tool.uv]
+# Patched soupsieve (>=4, a transitive dependency of the docs toolchain) requires
+# Python >=3.11.5, so only the dev lockfile is restricted to such interpreters to avoid
+# pinning vulnerable soupsieve 2.x. The published `requires-python` is unchanged.
+environments = ["python_full_version >= '3.11.5'"]
+override-dependencies = ["soupsieve>=4.0.0; python_full_version >= '3.11.5'"]
 
 [dependency-groups]
 dev = [

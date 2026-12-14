@@ -10,7 +10,11 @@ import numpy as np
 from typing_extensions import Self
 
 from perpetual.perpetual import IVBooster as CrateIVBooster
-from perpetual.utils import convert_input_array, convert_input_frame
+from perpetual.utils import (
+    convert_input_array,
+    convert_input_frame,
+    transform_input_frame,
+)
 
 
 class IVBooster:
@@ -134,11 +138,10 @@ class IVBooster:
         self.max_cat = max_cat
         self.interaction_constraints = interaction_constraints
         self.seed = seed
-
-        # Placeholder for standardized constraints and categorical features.
-        # These are usually calculated in fit(), but we need to pass something to __init__
-        # for CrateIVBooster if we follow the PerpetualBooster pattern of recreating it.
-        # However, IVBooster's fit currently uses the same instance.
+        self.feature_names_in_ = None
+        self.n_features_ = 0
+        self.cat_mapping: Dict[str, Any] = {}
+        self.cat_mapping_z: Dict[str, Any] = {}
 
         self.booster = CrateIVBooster(
             treatment_objective=treatment_objective,
@@ -165,6 +168,19 @@ class IVBooster:
             stopping_rounds=stopping_rounds,
         )
 
+    def _resolve_feature_indices(self, features: list) -> tuple[Dict[int, int], set]:
+        mc: Dict[int, int] = {}
+        if self.monotone_constraints:
+            for k, v in self.monotone_constraints.items():
+                idx = k if isinstance(k, int) else features.index(k)
+                mc[idx] = v
+        tmf: set = set()
+        if self.terminate_missing_features:
+            for k in self.terminate_missing_features:
+                idx = k if isinstance(k, int) else features.index(k)
+                tmf.add(idx)
+        return mc, tmf
+
     def fit(self, X, Z, y, w) -> Self:
         """
         Fit the IV model.
@@ -181,14 +197,47 @@ class IVBooster:
             Treatment received.
         """
         # Feature conversion
-        features_x, flat_x, rows_x, cols_x, _, _ = convert_input_frame(X, "auto", 1000)
+        features_x, flat_x, rows_x, cols_x, cat_features_x, cat_mapping_x = (
+            convert_input_frame(X, self.categorical_features, self.max_cat)
+        )
         self.feature_names_in_ = features_x
+        self.n_features_ = cols_x
+        self.cat_mapping = cat_mapping_x
 
         # Z conversion (features)
-        _, flat_z, rows_z, cols_z, _, _ = convert_input_frame(Z, "auto", 1000)
+        _, flat_z, rows_z, cols_z, _, cat_mapping_z = convert_input_frame(
+            Z, "auto", self.max_cat
+        )
+        self.cat_mapping_z = cat_mapping_z
 
         if rows_x != rows_z:
             raise ValueError("X and Z must have the same number of rows.")
+
+        crate_mc, crate_tmf = self._resolve_feature_indices(features_x)
+        self.booster = CrateIVBooster(
+            treatment_objective=self.treatment_objective,
+            outcome_objective=self.outcome_objective,
+            stage1_budget=self.stage1_budget,
+            stage2_budget=self.stage2_budget,
+            max_bin=self.max_bin,
+            num_threads=self.num_threads,
+            monotone_constraints=crate_mc,
+            interaction_constraints=self.interaction_constraints,
+            force_children_to_bound_parent=self.force_children_to_bound_parent,
+            missing=self.missing,
+            allow_missing_splits=self.allow_missing_splits,
+            create_missing_branch=self.create_missing_branch,
+            terminate_missing_features=crate_tmf,
+            missing_node_treatment=self.missing_node_treatment,
+            log_iterations=self.log_iterations,
+            seed=self.seed,
+            reset=self.reset,
+            categorical_features=cat_features_x,
+            timeout=self.timeout,
+            iteration_limit=self.iteration_limit,
+            memory_limit=self.memory_limit,
+            stopping_rounds=self.stopping_rounds,
+        )
 
         # Treatment conversion
         w_, _ = convert_input_array(w, self.treatment_objective)
@@ -215,7 +264,13 @@ class IVBooster:
         preds : ndarray
             Predicted Outcome.
         """
-        _, flat_x, rows_x, cols_x, _, _ = convert_input_frame(X, "auto", 1000)
+        _, flat_x, rows_x, cols_x = transform_input_frame(
+            X, getattr(self, "cat_mapping", {})
+        )
+        if getattr(self, "n_features_", 0) and cols_x != self.n_features_:
+            raise ValueError(
+                f"Columns mismatch: the data has {cols_x} features, but the model was fitted with {self.n_features_} features."
+            )
 
         w_cf_, _ = convert_input_array(
             w_counterfactual, self.treatment_objective
@@ -238,4 +293,8 @@ class IVBooster:
         obj.outcome_objective = params["outcome_objective"]
         obj.stage1_budget = params["stage1_budget"]
         obj.stage2_budget = params["stage2_budget"]
+        obj.feature_names_in_ = None
+        obj.n_features_ = 0
+        obj.cat_mapping = {}
+        obj.cat_mapping_z = {}
         return obj

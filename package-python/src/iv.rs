@@ -100,6 +100,7 @@ impl IVBooster {
         Ok(IVBooster { booster })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn fit(
         &mut self,
         flat_x: PyReadonlyArray1<f64>,
@@ -169,6 +170,6 @@ impl IVBooster {
             ("stage2_budget", self.booster.stage2_budget.into_py_any(py).unwrap()),
         ];
         let dict = key_vals.into_py_dict(py)?;
-        Ok(dict.into_py_any(py)?)
+        dict.into_py_any(py)
     }
 }

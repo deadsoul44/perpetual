@@ -517,6 +517,7 @@ impl MultiOutputBooster {
     /// * `y_cal` - Calibration targets (flattened).
     /// * `alpha` - Confidence levels.
     #[pyo3(signature=(flat_data, rows, cols, y, sample_weight, group, flat_data_cal, rows_cal, cols_cal, y_cal, alpha))]
+    #[allow(clippy::too_many_arguments)]
     pub fn calibrate_conformal(
         &mut self,
         flat_data: PyReadonlyArray1<f64>,
@@ -622,6 +623,7 @@ impl MultiOutputBooster {
     /// * `y_cal` - Calibration targets.
     /// * `alpha` - Confidence levels.
     #[pyo3(signature=(columns, masks, rows, y, sample_weight, group, columns_cal, masks_cal, rows_cal, y_cal, alpha))]
+    #[allow(clippy::too_many_arguments)]
     pub fn calibrate_conformal_columnar(
         &mut self,
         columns: Vec<PyReadonlyArray1<f64>>,
@@ -1170,7 +1172,7 @@ impl MultiOutputBooster {
         ];
         let dict = key_vals.into_py_dict(py);
 
-        Ok(dict?.into_py_any(py)?)
+        dict?.into_py_any(py)
     }
 
     pub fn calculate_drift(

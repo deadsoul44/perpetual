@@ -395,6 +395,12 @@ impl PerpetualBooster {
         method: ContributionsMethod,
     ) -> Vec<f64> {
         let mut contribs = vec![0.; (data.cols + 1) * data.rows];
+        let bias_idx = data.cols + 1;
+        contribs
+            .iter_mut()
+            .skip(bias_idx - 1)
+            .step_by(bias_idx)
+            .for_each(|v| *v += self.base_score);
         let row_pred_fn = match method {
             ContributionsMethod::Weight => Tree::predict_contributions_row_weight,
             ContributionsMethod::BranchDifference => Tree::predict_contributions_row_branch_difference,

@@ -149,6 +149,61 @@ impl ObjectiveFunction for HuberLoss {
         (g, Some(h), l)
     }
 
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let delta = self.delta.unwrap_or(1.0);
+        let delta32 = delta as f32;
+        let len = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
+
+        match sample_weight {
+            Some(weights) => {
+                for i in 0..len {
+                    let r = yhat[i] - y[i];
+                    let ar = r.abs();
+                    let diff = r as f32;
+                    let w = weights[i] as f32;
+                    if ar <= delta {
+                        grad[i] = diff * w;
+                        h[i] = w;
+                        loss[i] = (0.5 * r * r * weights[i]) as f32;
+                    } else {
+                        grad[i] = delta32 * diff.signum() * w;
+                        h[i] = 0.0;
+                        loss[i] = (delta * (ar - 0.5 * delta) * weights[i]) as f32;
+                    }
+                }
+            }
+            None => {
+                for i in 0..len {
+                    let r = yhat[i] - y[i];
+                    let ar = r.abs();
+                    let diff = r as f32;
+                    if ar <= delta {
+                        grad[i] = diff;
+                        h[i] = 1.0;
+                        loss[i] = (0.5 * r * r) as f32;
+                    } else {
+                        grad[i] = delta32 * diff.signum();
+                        h[i] = 0.0;
+                        loss[i] = (delta * (ar - 0.5 * delta)) as f32;
+                    }
+                }
+            }
+        }
+    }
+
     fn requires_batch_evaluation(&self) -> bool {
         false
     }

@@ -155,6 +155,18 @@ impl MultiOutputBooster {
         })
     }
 
+    /// Check that the target matrix has one column for each booster.
+    fn validate_targets(&self, y: &Matrix<f64>) -> Result<(), PerpetualError> {
+        if y.cols != self.n_boosters || y.data.len() != y.rows * y.cols {
+            return Err(PerpetualError::InvalidParameter(
+                "y".to_string(),
+                format!("{} columns, one per booster, with {} rows each", self.n_boosters, y.rows),
+                format!("{} values in total", y.data.len()),
+            ));
+        }
+        Ok(())
+    }
+
     /// Fit the multi-output booster.
     pub fn fit(
         &mut self,
@@ -163,8 +175,9 @@ impl MultiOutputBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.validate_targets(y)?;
         for i in 0..self.n_boosters {
-            let _ = self.boosters[i].fit(data, y.get_col(i), sample_weight, group);
+            self.boosters[i].fit(data, y.get_col(i), sample_weight, group)?;
         }
         Ok(())
     }
@@ -177,8 +190,9 @@ impl MultiOutputBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.validate_targets(y)?;
         for i in 0..self.n_boosters {
-            let _ = self.boosters[i].fit_columnar(data, y.get_col(i), sample_weight, group);
+            self.boosters[i].fit_columnar(data, y.get_col(i), sample_weight, group)?;
         }
         Ok(())
     }
@@ -411,7 +425,7 @@ impl MultiOutputBooster {
     /// Set the allow_missing_splits on the booster.
     /// * `allow_missing_splits` - Set if missing splits are allowed for the booster.
     pub fn set_allow_missing_splits(mut self, allow_missing_splits: bool) -> Self {
-        self.cfg.create_missing_branch = allow_missing_splits;
+        self.cfg.allow_missing_splits = allow_missing_splits;
         self.boosters = self
             .boosters
             .iter()

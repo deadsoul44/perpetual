@@ -4,7 +4,7 @@ Frequently Asked Questions
 How do I choose the best budget?
 --------------------------------
 
-Start with the default budget of ``0.5``. If you need higher accuracy and can allocate more training time, increase ``budget`` to ``1.0`` or higher. For rapid prototyping, ``0.1`` to ``0.3`` is often sufficient. Because ``budget`` controls both step size (:math:`\alpha = 10^{-\text{budget}}`) and internal generalization thresholds, increasing ``budget`` monotonically increases model capacity until the internal generalization control automatically halts splitting.
+Start with the default budget of ``0.5``. If you need higher accuracy and can allocate more training time, increase ``budget`` to ``1.0`` or higher (valid values are strictly between ``0`` and ``5``). For rapid prototyping, ``0.1`` to ``0.3`` is often sufficient. Because ``budget`` controls both step size (:math:`\alpha = 10^{-\text{budget}}`) and internal generalization thresholds, increasing ``budget`` monotonically increases model capacity until the internal generalization control automatically halts splitting.
 
 How does Perpetual prevent overfitting without a separate validation set?
 -------------------------------------------------------------------------

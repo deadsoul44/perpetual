@@ -92,6 +92,71 @@ impl ObjectiveFunction for FairLoss {
         Metric::RootMeanSquaredError
     }
 
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut grad = vec![0.0; len];
+        let mut hess = Some(vec![0.0; len]);
+        let mut loss = vec![0.0; len];
+        self.gradient_and_loss_into(y, yhat, sample_weight, group, &mut grad, &mut hess, &mut loss);
+        (grad, hess, loss)
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
+        let c = self.c.unwrap_or(1.0);
+        let c_sq = c * c;
+        let c32 = c as f32;
+        let c32_sq = c32 * c32;
+
+        match sample_weight {
+            Some(w) => {
+                for i in 0..len {
+                    let diff64 = yhat[i] - y[i];
+                    let abs64 = diff64.abs();
+                    let diff32 = diff64 as f32;
+                    let denom32 = diff32.abs() + c32;
+                    let wi = w[i];
+                    let w32 = wi as f32;
+
+                    grad[i] = c32 * diff32 / denom32 * w32;
+                    h[i] = c32_sq / (denom32 * denom32) * w32;
+                    loss[i] = (wi * (c * abs64 - c_sq * (abs64 / c + 1.0).ln())) as f32;
+                }
+            }
+            None => {
+                for i in 0..len {
+                    let diff64 = yhat[i] - y[i];
+                    let abs64 = diff64.abs();
+                    let diff32 = diff64 as f32;
+                    let denom32 = diff32.abs() + c32;
+
+                    grad[i] = c32 * diff32 / denom32;
+                    h[i] = c32_sq / (denom32 * denom32);
+                    loss[i] = (c * abs64 - c_sq * (abs64 / c + 1.0).ln()) as f32;
+                }
+            }
+        }
+    }
+
     fn requires_batch_evaluation(&self) -> bool {
         false
     }

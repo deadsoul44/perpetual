@@ -30,28 +30,47 @@ impl IsotonicCalibrator {
         }
 
         // Pair up (prediction, truth) and sort by prediction
-        let mut data: Vec<(f64, f64)> = y_pred.iter().zip(y_true.iter()).map(|(&p, &t)| (p, t)).collect();
+        let mut data: Vec<(f64, f64)> = y_pred
+            .iter()
+            .zip(y_true.iter())
+            .filter(|(p, t)| !p.is_nan() && !t.is_nan())
+            .map(|(&p, &t)| (p, t))
+            .collect();
+        if data.is_empty() {
+            return Self::default();
+        }
         // Sort by prediction primarily, then by truth
         data.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
 
-        // PAVA algorithm
-        // We use the "pool adjacent violators" algorithm to find the monotonic function
-        // that minimizes squared error.
-
-        // Stack stores indices of blocks: (sum_y, count, value, sum_x)
-        let mut blocks_w_x: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(y_pred.len());
-
-        // Re-run with sum_x tracking
+        // Pre-pool tied predictions so initial x coordinates are strictly increasing.
+        // Without pre-pooling, identical predictions (common in tree leaves) with
+        // sorted 0/1 targets would not violate monotonicity (0.0 <= 1.0), leaving
+        // duplicate thresholds (x1 == x0) that divide by zero during interpolation.
+        let mut unique_points: Vec<(f64, f64, f64)> = Vec::with_capacity(data.len());
         for (pred, target) in data {
-            let mut current_sum_y = target;
-            let mut current_sum_x = pred;
-            let mut current_count = 1.0;
+            if let Some((last_sum_y, last_count, last_pred)) = unique_points.last_mut()
+                && last_pred.total_cmp(&pred).is_eq()
+            {
+                *last_sum_y += target;
+                *last_count += 1.0;
+            } else {
+                unique_points.push((target, 1.0, pred));
+            }
+        }
 
-            // Merge down
+        // PAVA algorithm
+        // Stack stores blocks: (sum_y, count, mean_y, weighted_sum_x)
+        let mut blocks_w_x: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(unique_points.len());
+
+        for (sum_y, count, pred) in unique_points {
+            let mut current_sum_y = sum_y;
+            let mut current_count = count;
+            let mut current_sum_x = pred * count;
+
+            // Merge adjacent violators
             while let Some((prev_sum_y, prev_count, prev_val, prev_sum_x)) = blocks_w_x.last_mut() {
                 let curr_val = current_sum_y / current_count;
                 if *prev_val > curr_val {
-                    // Merge
                     current_sum_y += *prev_sum_y;
                     current_count += *prev_count;
                     current_sum_x += *prev_sum_x;
@@ -118,8 +137,13 @@ impl IsotonicCalibrator {
                 let y0 = self.values[idx];
                 let y1 = self.values[idx + 1];
 
-                let slope = (y1 - y0) / (x1 - x0);
-                calibrated.push(y0 + slope * (p - x0));
+                let dx = x1 - x0;
+                if dx.abs() <= f64::EPSILON {
+                    calibrated.push(0.5 * (y0 + y1));
+                } else {
+                    let slope = (y1 - y0) / dx;
+                    calibrated.push(y0 + slope * (p - x0));
+                }
             }
         }
         calibrated
@@ -181,5 +205,25 @@ mod tests {
         assert!(calibrator.thresholds.is_empty());
         let transformed = calibrator.transform(&[0.5]);
         assert_eq!(transformed[0], 0.5);
+    }
+
+    #[test]
+    fn test_isotonic_tied_predictions() {
+        // Tree models often assign identical predictions to multiple samples in the same leaf.
+        let y_pred = vec![0.2, 0.5, 0.5, 0.8];
+        let y_true = vec![0.0, 0.0, 1.0, 1.0];
+        let calibrator = IsotonicCalibrator::new(&y_pred, &y_true);
+
+        // Thresholds must be strictly increasing: [0.2, 0.5, 0.8]
+        assert_eq!(calibrator.thresholds, vec![0.2, 0.5, 0.8]);
+        assert_eq!(calibrator.values, vec![0.0, 0.5, 1.0]);
+
+        let out = calibrator.transform(&[0.2, 0.35, 0.5, 0.65, 0.8]);
+        for &v in &out {
+            assert!(!v.is_nan() && v.is_finite());
+        }
+        assert!((out[2] - 0.5).abs() < 1e-12);
+        assert!((out[1] - 0.25).abs() < 1e-12);
+        assert!((out[3] - 0.75).abs() < 1e-12);
     }
 }

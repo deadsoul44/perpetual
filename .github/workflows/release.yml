@@ -16,10 +16,10 @@ jobs:
     runs-on: "windows-latest"
     steps:
       - uses: actions/checkout@v4
-      - name: Install latests stable Rust
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install latest stable Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
@@ -58,9 +58,9 @@ jobs:
       - name: Install OpenMP
         run: brew install libomp
       - name: Install latest stable Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
@@ -90,10 +90,10 @@ jobs:
         pyversion: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
-      - name: Install latests stable Rust
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install latest stable Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
@@ -126,10 +126,10 @@ jobs:
         pyversion: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
-      - name: Install latests stable Rust
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install latest stable Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
@@ -163,9 +163,9 @@ jobs:
       - uses: actions/checkout@v4
       
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
 
       - name: Setup Python
@@ -195,12 +195,7 @@ jobs:
       - name: Generate R Documentation
         shell: bash
         run: |
-            # Temporarily patch Makevars to allow network build for roxygen2
-            if [ -f "package-r/src/Makevars" ]; then
-                sed -i "s/ --config 'source.crates-io.replace-with=\"vendored-sources\"' --config 'source.vendored-sources.directory=\"..\/..\/inst\/v\"'//g" package-r/src/Makevars
-            fi
-            
-            # Generate documentation
+            # Generate documentation (Makevars automatically uses crates.io when src/v is absent)
             Rscript -e 'roxygen2::roxygenise("package-r")'
             
             # Clean up compiled artifacts so they aren't committed to r-universe
@@ -228,17 +223,6 @@ jobs:
           cp -r ../package_r_temp/* .
           cp -r ../package_r_temp/. . 2>/dev/null || true
           rm -rf ../package_r_temp
-
-          # Patch Makevars to remove local vendoring and allow network build
-          if [ -f "src/Makevars" ]; then
-             sed -i "s/ --config 'source.crates-io.replace-with=\"vendored-sources\"' --config 'source.vendored-sources.directory=\"..\/..\/inst\/v\"'//g" src/Makevars
-             echo "Patched src/Makevars to allow network build"
-          fi
-          
-          if [ -f "src/Makevars.win" ]; then
-             sed -i "s/ --config 'source.crates-io.replace-with=\"vendored-sources\"' --config 'source.vendored-sources.directory=\"..\/..\/inst\/v\"'//g" src/Makevars.win
-             echo "Patched src/Makevars.win to allow network build"
-          fi
 
           # Add and Push
           git add .
@@ -269,9 +253,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install latest stable Rust
-        uses: dtolnay/rust-toolchain@nightly
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: nightly
+          toolchain: stable
       - uses: Swatinem/rust-cache@v2
       - name: Publish Crate
         run: cargo publish --token ${CRATES_TOKEN} --allow-dirty

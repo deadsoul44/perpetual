@@ -81,8 +81,11 @@ pub fn is_missing(value: &f64, missing: &f64) -> bool {
     }
 }
 
-/// Calculate the constraint weight given bounds
-/// and a constraint.
+/// Calculate the weight given the node bounds.
+///
+/// The bounds are inherited from monotonically constrained ancestors and have to hold for the
+/// whole subtree, so they are enforced whether or not the feature being split is constrained.
+/// For nodes without such ancestors the bounds are infinite and the weight is unchanged.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn constrained_weight(
@@ -90,25 +93,13 @@ pub fn constrained_weight(
     hessian_sum: f32,
     lower_bound: f32,
     upper_bound: f32,
-    constraint: Option<&Constraint>,
+    _constraint: Option<&Constraint>,
 ) -> f32 {
-    let weight = weight(gradient_sum, hessian_sum);
-    match constraint {
-        None | Some(Constraint::Unconstrained) => weight,
-        _ => {
-            if weight > upper_bound {
-                upper_bound
-            } else if weight < lower_bound {
-                lower_bound
-            } else {
-                weight
-            }
-        }
-    }
+    clamp_to_bounds(weight(gradient_sum, hessian_sum), lower_bound, upper_bound)
 }
 
-/// Calculate the constraint weight given bounds
-/// and a constraint.
+/// Calculate the weight given the node bounds, for a constant hessian.
+/// See [`constrained_weight`].
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn constrained_weight_const_hess(
@@ -116,20 +107,19 @@ pub fn constrained_weight_const_hess(
     count_sum: usize,
     lower_bound: f32,
     upper_bound: f32,
-    constraint: Option<&Constraint>,
+    _constraint: Option<&Constraint>,
 ) -> f32 {
-    let weight = weight_const_hess(gradient_sum, count_sum);
-    match constraint {
-        None | Some(Constraint::Unconstrained) => weight,
-        _ => {
-            if weight > upper_bound {
-                upper_bound
-            } else if weight < lower_bound {
-                lower_bound
-            } else {
-                weight
-            }
-        }
+    clamp_to_bounds(weight_const_hess(gradient_sum, count_sum), lower_bound, upper_bound)
+}
+
+#[inline]
+fn clamp_to_bounds(weight: f32, lower_bound: f32, upper_bound: f32) -> f32 {
+    if weight > upper_bound {
+        upper_bound
+    } else if weight < lower_bound {
+        lower_bound
+    } else {
+        weight
     }
 }
 
@@ -351,10 +341,11 @@ where
             }
         }
     }
-    // If there are still percentiles left, pad with the last value.
-    if let Some(&last_val) = v.iter().last() {
+    // If there are still percentiles left, pad with the maximum sorted value.
+    if let Some(&last_idx) = idx.last() {
+        let max_val = v[last_idx];
         while p.len() < percentiles.len() {
-            p.push(last_val);
+            p.push(max_val);
         }
     }
     p

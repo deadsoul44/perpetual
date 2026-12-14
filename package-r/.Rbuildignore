@@ -11,6 +11,7 @@
 ^src/.*\.dll$
 ^src/.*\.a$
 ^src/.*\.pdb$
+^R_library$
 
 
 

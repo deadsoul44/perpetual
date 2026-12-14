@@ -24,6 +24,8 @@ test_that("predict(type='contribution') average method returns valid values", {
   expect_true(is.matrix(contribs))
   expect_true(!any(is.na(contribs)))
   expect_true(all(is.finite(contribs)))
+  raw_preds <- predict(model, data$X, type = "raw")
+  expect_equal(rowSums(contribs), raw_preds, tolerance = 1e-5)
 })
 
 test_that("predict(type='contribution') weight method works", {

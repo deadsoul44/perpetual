@@ -39,8 +39,7 @@ pub fn log_loss(y: &[f64], yhat: &[f64], sample_weight: &[f64]) -> f64 {
         .zip(sample_weight)
         .map(|((y_, yhat_), w_)| {
             w_sum += *w_;
-            let yhat_ = f64::ONE / (f64::ONE + (-*yhat_).exp());
-            -(*y_ * yhat_.ln() + (f64::ONE - *y_) * ((f64::ONE - yhat_).ln())) * *w_
+            (yhat_.max(0.0) - *y_ * *yhat_ + (-yhat_.abs()).exp().ln_1p()) * *w_
         })
         .sum::<f64>();
     res / w_sum

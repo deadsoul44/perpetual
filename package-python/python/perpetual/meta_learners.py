@@ -117,7 +117,9 @@ class SLearner:
         y_arr = np.asarray(y, dtype=float)
 
         self._n_features = x_arr.shape[1]
-        self.learner.fit(x_arr.ravel(), x_arr.shape[0], x_arr.shape[1], w_arr, y_arr)
+        self.learner.fit(
+            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1], w_arr, y_arr
+        )
         return self
 
     @property
@@ -144,7 +146,9 @@ class SLearner:
             Estimated treatment effect for each sample.
         """
         x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(x_arr.ravel(), x_arr.shape[0], x_arr.shape[1])
+        return self.learner.predict(
+            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -182,7 +186,7 @@ class TLearner:
         x_arr = np.asarray(X, dtype=float, order="F")
         self._n_features = x_arr.shape[1]
         self.learner.fit(
-            x_arr.ravel(),
+            x_arr.ravel(order="F"),
             x_arr.shape[0],
             x_arr.shape[1],
             _validate_binary_treatment(w),
@@ -199,7 +203,9 @@ class TLearner:
 
     def predict(self, X) -> np.ndarray:
         x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(x_arr.ravel(), x_arr.shape[0], x_arr.shape[1])
+        return self.learner.predict(
+            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +232,7 @@ class XLearner:
         x_arr = np.asarray(X, dtype=float, order="F")
         self._n_features = x_arr.shape[1]
         self.learner.fit(
-            x_arr.ravel(),
+            x_arr.ravel(order="F"),
             x_arr.shape[0],
             x_arr.shape[1],
             _validate_binary_treatment(w),
@@ -243,7 +249,9 @@ class XLearner:
 
     def predict(self, X) -> np.ndarray:
         x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(x_arr.ravel(), x_arr.shape[0], x_arr.shape[1])
+        return self.learner.predict(
+            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +278,7 @@ class DRLearner:
         x_arr = np.asarray(X, dtype=float, order="F")
         self._n_features = x_arr.shape[1]
         self.learner.fit(
-            x_arr.ravel(),
+            x_arr.ravel(order="F"),
             x_arr.shape[0],
             x_arr.shape[1],
             _validate_binary_treatment(w),
@@ -287,4 +295,6 @@ class DRLearner:
 
     def predict(self, X) -> np.ndarray:
         x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(x_arr.ravel(), x_arr.shape[0], x_arr.shape[1])
+        return self.learner.predict(
+            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
+        )

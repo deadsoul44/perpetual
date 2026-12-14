@@ -57,6 +57,7 @@ impl PerpetualBooster {
         init=None,
         save_node_stats=false,
     ))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new<'py>(
         objective: Option<Bound<'py, PyAny>>,
         budget: f32,
@@ -488,6 +489,7 @@ impl PerpetualBooster {
     /// * `y_cal` - Calibration targets.
     /// * `alpha` - Confidence levels.
     #[pyo3(signature=(flat_data, rows, cols, y, sample_weight, group, flat_data_cal, rows_cal, cols_cal, y_cal, alpha))]
+    #[allow(clippy::too_many_arguments)]
     pub fn calibrate_conformal(
         &mut self,
         flat_data: PyReadonlyArray1<f64>,
@@ -598,6 +600,7 @@ impl PerpetualBooster {
     /// * `y_cal` - Calibration targets.
     /// * `alpha` - Confidence levels.
     #[pyo3(signature=(columns, masks, rows, y, sample_weight, group, columns_cal, masks_cal, rows_cal, y_cal, alpha))]
+    #[allow(clippy::too_many_arguments)]
     pub fn calibrate_conformal_columnar(
         &mut self,
         columns: Vec<PyReadonlyArray1<f64>>,
@@ -1276,6 +1279,6 @@ impl PerpetualBooster {
         ];
         let dict = key_vals.into_py_dict(py);
 
-        Ok(dict?.into_py_any(py)?)
+        dict?.into_py_any(py)
     }
 }

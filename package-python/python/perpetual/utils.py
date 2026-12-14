@@ -48,6 +48,61 @@ def type_series(y):
         return ""
 
 
+def _encode_categories(values, categories) -> np.ndarray:
+    """Encode ``values`` as 1-based positions in the sorted ``categories``.
+
+    Missing values (``"nan"``) and values that are not in ``categories`` are encoded as NaN.
+    """
+    values = np.asarray(values).astype(str)
+    categories = np.asarray(categories, dtype=str)
+    encoded = np.full(values.shape, np.nan)
+    if len(categories) == 0:
+        return encoded
+    position = np.searchsorted(categories, values)
+    known = position < len(categories)
+    known[known] = categories[position[known]] == values[known]
+    encoded[known] = position[known] + 1.0
+    return encoded
+
+
+def _squeeze_single_column(x):
+    """Turn a target of shape ``(n_samples, 1)`` into a 1-D target."""
+    kind = type_df(x)
+    if kind == "pandas_df" and x.shape[1] == 1:
+        return x.iloc[:, 0]
+    if kind == "polars_df" and x.shape[1] == 1:
+        return x.to_series(0)
+    if kind == "numpy" and x.ndim == 2 and x.shape[1] == 1:
+        return x[:, 0]
+    return x
+
+
+def _polars_float64_column(series) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Return the values (as float64) and the validity bitmap of a Polars Series.
+
+    The Arrow buffers are used without copying whenever the Series is already a
+    non-sliced Float64 Series.
+    """
+    import polars as pl
+    import pyarrow as pa
+
+    if series.dtype != pl.Float64:
+        series = series.cast(pl.Float64)
+    arr = series.to_arrow()
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks() if arr.num_chunks > 1 else arr.chunk(0)
+    if arr.offset != 0:
+        # The buffers of a sliced Series start at the first row of the Series it was
+        # sliced from, so copy the rows (nulls become NaN, which is missing too).
+        return series.to_numpy(), None
+
+    # buffers[0] is the validity bitmap, buffers[1] the values. The values are truncated
+    # to the number of rows to exclude Arrow buffer padding.
+    buffers = arr.buffers()
+    mask = None if buffers[0] is None else np.frombuffer(buffers[0], dtype=np.uint8)
+    return np.frombuffer(buffers[1], dtype=np.float64)[: len(series)], mask
+
+
 def convert_input_array(
     x, objective, is_target=False, is_int=False, is_classification=None
 ) -> np.ndarray:
@@ -59,6 +114,9 @@ def convert_input_array(
         The converted array and the detected class labels (empty list if not classification).
     """
     classes_ = []
+
+    if is_target:
+        x = _squeeze_single_column(x)
 
     if is_scipy_sparse(x):
         x_ = np.asarray(x.toarray()).squeeze()
@@ -105,7 +163,7 @@ def convert_input_array(
     if len(x_.shape) == 2:
         x_ = x_.ravel(order="F")
 
-    return x_, classes_
+    return np.ascontiguousarray(x_), classes_
 
 
 def convert_input_frame(
@@ -137,6 +195,27 @@ def convert_input_frame(
             else np.asarray(X.todense(order="F"))
         )
         features_ = list(map(str, range(X_.shape[1])))
+    elif type_df(X) == "polars_df":
+        (
+            features_,
+            columns,
+            masks,
+            rows,
+            cols,
+            categorical_features_,
+            cat_mapping,
+        ) = convert_input_frame_columnar(X, categorical_features, max_cat)
+        col_arrays = []
+        for col_arr, mask in zip(columns, masks):
+            arr = np.array(col_arr, dtype=np.float64, copy=mask is not None)
+            if mask is not None:
+                valid = np.unpackbits(mask, bitorder="little")[:rows].astype(bool)
+                arr[~valid] = np.nan
+            col_arrays.append(arr)
+        flat_data = (
+            np.concatenate(col_arrays) if col_arrays else np.empty(0, dtype=np.float64)
+        )
+        return features_, flat_data, rows, cols, categorical_features_, cat_mapping
     else:
         raise ValueError(f"Object type {type(X)} is not supported.")
 
@@ -156,27 +235,23 @@ def convert_input_frame(
     cat_mapping = {}  # key: feature_name, value: ordered category names
     cat_to_num = []
     if categorical_features_:
+        # The encoding below replaces the columns in place, never modify the caller's data.
+        X_ = X_.copy()
         for i in categorical_features_:
-            categories, inversed = np.unique(X_[:, i].astype(str), return_inverse=True)
-
-            categories = list(categories)
-            if "nan" in categories:
-                categories.remove("nan")
-            categories.insert(0, "nan")
-
-            inversed = inversed + 1.0
-
-            if len(categories) > max_cat:
-                cat_to_num.append(i)
-                logger.warning(
-                    f"Feature {features_[i]} will be treated as numerical since the number of categories ({len(categories)}) exceeds max_cat ({max_cat}) threshold."
-                )
+            values = X_[:, i].astype(str)
+            categories = np.unique(values[values != "nan"])
 
             feature_name = features_[i]
-            cat_mapping[feature_name] = categories
-            ind_nan = len(categories)
-            inversed[inversed == ind_nan] = np.nan
-            X_[:, i] = inversed
+            # Missing values come first in the mapping, the encoded categories start at 1.
+            cat_mapping[feature_name] = ["nan", *categories.tolist()]
+
+            if len(cat_mapping[feature_name]) > max_cat:
+                cat_to_num.append(i)
+                logger.warning(
+                    f"Feature {features_[i]} will be treated as numerical since the number of categories ({len(cat_mapping[feature_name])}) exceeds max_cat ({max_cat}) threshold."
+                )
+
+            X_[:, i] = _encode_categories(values, categories)
 
         categorical_features_ = [
             x for x in categorical_features_ if x not in cat_to_num
@@ -244,7 +319,6 @@ def convert_input_frame_columnar(
     columns = []
     masks = []
     import polars as pl
-    import pyarrow as pa
 
     for i, col_name in enumerate(features_):
         if i in categorical_set:
@@ -258,12 +332,7 @@ def convert_input_frame_columnar(
 
             # Get sorted unique non-null categories (consistent with Pandas np.unique path)
             valid_strs = str_np[~null_mask]
-            if len(valid_strs) > 0:
-                cats = sorted(set(valid_strs))
-                cats = [c for c in cats if c != "nan"]
-            else:
-                cats = []
-
+            cats = [c for c in sorted(set(valid_strs)) if c != "nan"]
             cats.insert(0, "nan")
 
             if len(cats) > max_cat:
@@ -274,40 +343,17 @@ def convert_input_frame_columnar(
 
             cat_mapping[col_name] = cats
 
-            # Encode: use searchsorted on sorted cats (without "nan" at 0) for vectorized mapping
-            cats_no_nan = cats[1:]  # remove "nan" prefix
-            cats_arr = np.array(cats_no_nan)
+            # Encode: the position in the sorted categories (without "nan") + 1
             out_values = np.full(rows, np.nan, dtype=np.float64)
-            valid_indices = ~null_mask
-            if valid_indices.any():
-                encoded = np.searchsorted(cats_arr, valid_strs) + 1.0
-                out_values[valid_indices] = encoded
+            out_values[~null_mask] = _encode_categories(valid_strs, cats[1:])
 
             columns.append(out_values)
             masks.append(None)  # Categorical encoding handles NaNs
         else:
             # For non-categorical columns, use zero-copy via Arrow
-            series = X[col_name]
-            # Use Arrow to get validity bitmap and values zero-copy
-            arr = series.to_arrow()
-            if isinstance(arr, pa.ChunkedArray):
-                if arr.num_chunks > 1:
-                    arr = arr.combine_chunks()
-                else:
-                    arr = arr.chunk(0)
-
-            # Check buffers
-            buffers = arr.buffers()
-            # buffers[0] is validity bitmap
-            # buffers[1] is values
-            if buffers[0] is None:
-                masks.append(None)
-            else:
-                masks.append(np.frombuffer(buffers[0], dtype=np.uint8))
-
-            # values — truncate to `rows` to exclude Arrow buffer padding
-            col_array = np.frombuffer(buffers[1], dtype=np.float64)[:rows]
+            col_array, mask = _polars_float64_column(X[col_name])
             columns.append(col_array)
+            masks.append(mask)
 
     if categorical_features_:
         categorical_features_ = [
@@ -341,19 +387,33 @@ def transform_input_frame(X, cat_mapping) -> Tuple[List[str], np.ndarray, int, i
             else np.asarray(X.todense(order="F"))
         )
         features_ = list(map(str, range(X_.shape[1])))
+    elif type_df(X) == "polars_df":
+        features_, columns, masks, rows, cols = transform_input_frame_columnar(
+            X, cat_mapping
+        )
+        col_arrays = []
+        for col_arr, mask in zip(columns, masks):
+            arr = np.array(col_arr, dtype=np.float64, copy=mask is not None)
+            if mask is not None:
+                valid = np.unpackbits(mask, bitorder="little")[:rows].astype(bool)
+                arr[~valid] = np.nan
+            col_arrays.append(arr)
+        flat_data = (
+            np.concatenate(col_arrays) if col_arrays else np.empty(0, dtype=np.float64)
+        )
+        return features_, flat_data, rows, cols
     else:
         raise ValueError(f"Object type {type(X)} is not supported.")
 
     if cat_mapping:
+        # The encoding replaces the columns in place, never modify the caller's data.
+        X_ = X_.copy()
         for feature_name, categories in cat_mapping.items():
             feature_index = features_.index(feature_name)
-            cats = categories.copy()
-            cats.remove("nan")
-            x_enc = np.searchsorted(cats, X_[:, feature_index].astype(str))
-            x_enc = x_enc + 1.0
-            ind_nan = len(categories)
-            x_enc[x_enc == ind_nan] = np.nan
-            X_[:, feature_index] = x_enc
+            # The first category is the missing value placeholder.
+            X_[:, feature_index] = _encode_categories(
+                X_[:, feature_index], categories[1:]
+            )
 
     if not np.issubdtype(X_.dtype, "float64"):
         X_ = X_.astype(dtype="float64", copy=False)
@@ -376,46 +436,28 @@ def transform_input_frame_columnar(
     columns = []
     masks = []
     import polars as pl
-    import pyarrow as pa
 
     for i, col_name in enumerate(features_):
         if cat_mapping and col_name in cat_mapping:
             # For categorical columns, encode using the existing cat_mapping.
             # Cast to String first to bypass Polars' global string cache
             # which can make Arrow DictionaryArray dictionaries unreliable.
-            categories = cat_mapping[col_name]
-            cats = categories.copy()
-            cats.remove("nan")
+            # The first category is the missing value placeholder.
+            cats = cat_mapping[col_name][1:]
 
             str_series = X[col_name].cast(pl.String)
             str_np = str_series.to_numpy(allow_copy=True)
             null_mask = str_series.is_null().to_numpy()
 
             x_enc = np.full(rows, np.nan, dtype=np.float64)
-            valid_indices = ~null_mask
-            if valid_indices.any():
-                valid_strs = str_np[valid_indices]
-                encoded = np.searchsorted(cats, valid_strs) + 1.0
-                ind_nan = len(categories)
-                encoded[encoded == ind_nan] = np.nan
-                x_enc[valid_indices] = encoded
+            x_enc[~null_mask] = _encode_categories(str_np[~null_mask], cats)
 
             columns.append(x_enc)
             masks.append(None)
         else:
-            series = X[col_name]
-            arr = series.to_arrow()
-            if isinstance(arr, pa.ChunkedArray):
-                if arr.num_chunks > 1:
-                    arr = arr.combine_chunks()  # Fallback for chunked
-                else:
-                    arr = arr.chunk(0)
-            buffers = arr.buffers()
-            if buffers[0] is None:
-                masks.append(None)
-            else:
-                masks.append(np.frombuffer(buffers[0], dtype=np.uint8))
-            columns.append(np.frombuffer(buffers[1], dtype=np.float64)[:rows])
+            col_array, mask = _polars_float64_column(X[col_name])
+            columns.append(col_array)
+            masks.append(mask)
 
     return features_, columns, masks, rows, cols
 

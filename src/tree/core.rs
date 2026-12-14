@@ -185,10 +185,11 @@ impl Tree {
 
         let mut leaf_bounds: Vec<(f64, usize, usize)> = Vec::new();
 
+        let children_per_split = if splitter.get_create_missing_branch() { 3 } else { 2 };
         growable.add_node(root_node);
         while !growable.is_empty() {
             // If this will push us over the number of allocated nodes, break.
-            if self.nodes.len() + 2 > n_nodes_alloc {
+            if n_nodes + children_per_split > n_nodes_alloc || self.nodes.len() + children_per_split > n_nodes_alloc {
                 self.stopper = TreeStopper::MaxNodes;
                 break;
             }
@@ -354,11 +355,36 @@ impl Tree {
     }
 
     pub fn remove_children(&mut self, node_idx: usize) {
-        let (_removed_node_idx, removed_node) = self.nodes.remove_entry(&node_idx).unwrap();
-        if !removed_node.is_leaf {
+        if let Some(removed_node) = self.nodes.remove(&node_idx)
+            && !removed_node.is_leaf
+        {
             self.remove_children(removed_node.left_child);
             self.remove_children(removed_node.right_child);
+            if removed_node.has_missing_branch() {
+                self.remove_children(removed_node.missing_node);
+            }
         }
+    }
+
+    pub fn refresh_metadata(&mut self) {
+        self.n_leaves = self.nodes.values().filter(|n| n.is_leaf).count();
+        self.depth = self.compute_depth(0);
+    }
+
+    fn compute_depth(&self, node_idx: usize) -> usize {
+        let Some(node) = self.nodes.get(&node_idx) else {
+            return 0;
+        };
+        if node.is_leaf {
+            return 0;
+        }
+        let mut max_child = self
+            .compute_depth(node.left_child)
+            .max(self.compute_depth(node.right_child));
+        if node.has_missing_branch() {
+            max_child = max_child.max(self.compute_depth(node.missing_node));
+        }
+        1 + max_child
     }
 
     pub fn value_partial_dependence(&self, feature: usize, value: f64, missing: &f64) -> f64 {
@@ -933,6 +959,143 @@ mod tests {
         assert_eq!(data.rows, pred_nodes.len());
 
         Ok(())
+    }
+
+    #[test]
+    fn test_ternary_tree_small_arena_and_remove_children() {
+        use crate::booster::config::MissingNodeTreatment;
+        use crate::splitter::MissingBranchSplitter;
+        use crate::tree::core::TreeStopper;
+
+        let objective_function = Objective::SquaredLoss;
+        // 6 rows, 2 cols with missing values so ternary branches are exercised
+        let data_vec = vec![
+            f64::NAN,
+            0.0,
+            1.0,
+            10.0,
+            11.0,
+            12.0,
+            0.0,
+            1.0,
+            f64::NAN,
+            5.0,
+            6.0,
+            7.0,
+        ];
+        let y = vec![0.0, 1.0, 2.0, 10.0, 11.0, 12.0];
+        let yhat = vec![5.0; y.len()];
+        let (mut grad, mut hess) = objective_function.gradient(&y, &yhat, None, None);
+        let is_const_hess = hess.is_none();
+        let loss = objective_function.loss(&y, &yhat, None, None);
+
+        let data = Matrix::new(&data_vec, 6, 2);
+        let b = bin_matrix(&data, None, 10, f64::NAN, None).unwrap();
+        let bdata = Matrix::new(&b.binned_data, data.rows, data.cols);
+        let col_index: Vec<usize> = (0..data.cols).collect();
+
+        // n_nodes_alloc = 6 allows root (1) + 1 ternary split (+3 = 4 nodes),
+        // then next ternary split would need 4 + 3 = 7 > 6 and MUST stop safely with MaxNodes
+        // (previously 4 + 2 <= 6 passed the check and overflowed hist_tree[6]!).
+        let n_nodes_alloc = 6;
+        let mut hist_tree_owned: Vec<NodeHistogramOwned> = (0..n_nodes_alloc)
+            .map(|_| NodeHistogramOwned::empty_from_cuts(&b.cuts, &col_index, is_const_hess, false))
+            .collect();
+        let mut hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let mut split_info_vec: Vec<SplitInfo> = (0..col_index.len()).map(|_| SplitInfo::default()).collect();
+        let mut split_info_slice = SplitInfoSlice::new(&mut split_info_vec);
+
+        let splitter = MissingBranchSplitter::new(
+            0.3,
+            true,
+            ConstraintMap::new(),
+            HashSet::new(),
+            MissingNodeTreatment::AssignToParent,
+            false,
+            Some(vec![vec![0]]),
+        );
+
+        let mut tree = Tree::new();
+        tree.fit(
+            &objective_function,
+            &bdata,
+            data.index.to_owned(),
+            &col_index,
+            &mut grad,
+            hess.as_deref_mut(),
+            &splitter,
+            &pool,
+            None,
+            &loss,
+            &y,
+            &yhat,
+            None,
+            None,
+            is_const_hess,
+            &mut hist_tree,
+            None,
+            &mut split_info_slice,
+            n_nodes_alloc,
+            false,
+        );
+
+        assert_eq!(tree.nodes.len(), 4);
+        assert!(matches!(tree.stopper, TreeStopper::MaxNodes));
+
+        // Second check: deeper ternary tree with interaction_constraints = [[0], [1]]
+        // (no path may split on both feature 0 and feature 1) and recursive remove_children
+        // cleaning up nested missing_node subtrees.
+        let n_nodes_alloc_deep = 20;
+        let mut hist_deep_owned: Vec<NodeHistogramOwned> = (0..n_nodes_alloc_deep)
+            .map(|_| NodeHistogramOwned::empty_from_cuts(&b.cuts, &col_index, is_const_hess, false))
+            .collect();
+        let mut hist_deep: Vec<NodeHistogram> = hist_deep_owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let (mut grad2, mut hess2) = objective_function.gradient(&y, &yhat, None, None);
+        let splitter_ic = MissingBranchSplitter::new(
+            0.3,
+            true,
+            ConstraintMap::new(),
+            HashSet::new(),
+            MissingNodeTreatment::AssignToParent,
+            false,
+            Some(vec![vec![0], vec![1]]),
+        );
+        let mut deep_tree = Tree::new();
+        deep_tree.fit(
+            &objective_function,
+            &bdata,
+            data.index.to_owned(),
+            &col_index,
+            &mut grad2,
+            hess2.as_deref_mut(),
+            &splitter_ic,
+            &pool,
+            None,
+            &loss,
+            &y,
+            &yhat,
+            None,
+            None,
+            is_const_hess,
+            &mut hist_deep,
+            None,
+            &mut split_info_slice,
+            n_nodes_alloc_deep,
+            false,
+        );
+
+        let root_feat = deep_tree.nodes[&0].split_feature;
+        for node in deep_tree.nodes.values() {
+            if !node.is_leaf {
+                assert_eq!(node.split_feature, root_feat);
+            }
+        }
+
+        // Verify remove_children removes all nested missing_node subtrees too
+        deep_tree.remove_children(0);
+        assert!(deep_tree.nodes.is_empty());
     }
 
     // TODO: add test_tree_ranking

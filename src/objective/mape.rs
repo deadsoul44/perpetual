@@ -49,6 +49,7 @@ impl ObjectiveFunction for MapeLoss {
 
         match sample_weight {
             Some(w) => {
+                let mut h = Vec::with_capacity(len);
                 for i in 0..len {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
@@ -65,8 +66,9 @@ impl ObjectiveFunction for MapeLoss {
                         0.0
                     };
                     g.push(w_val * sign / denom);
+                    h.push(w_val);
                 }
-                (g, None)
+                (g, Some(h))
             }
             None => {
                 for i in 0..len {
@@ -92,6 +94,83 @@ impl ObjectiveFunction for MapeLoss {
 
     fn default_metric(&self) -> Metric {
         Metric::RootMeanSquaredError
+    }
+
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut grad = vec![0.0; len];
+        let mut hess = None;
+        let mut loss = vec![0.0; len];
+        self.gradient_and_loss_into(y, yhat, sample_weight, group, &mut grad, &mut hess, &mut loss);
+        (grad, hess, loss)
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        let eps64 = 1e-4_f64;
+        let eps32 = 1e-4_f32;
+
+        match sample_weight {
+            Some(w) => {
+                let h = hess.get_or_insert_with(|| vec![0.0; len]);
+                if h.len() != len {
+                    h.resize(len, 0.0);
+                }
+                for i in 0..len {
+                    let yi = y[i];
+                    let yhi = yhat[i];
+                    let wi = w[i];
+                    let y_val = yi as f32;
+                    let diff32 = (yhi as f32) - y_val;
+                    let denom32 = y_val.abs().max(eps32);
+                    let sign = if diff32 > 0.0 {
+                        1.0
+                    } else if diff32 < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    let w32 = wi as f32;
+                    grad[i] = w32 * sign / denom32;
+                    h[i] = w32;
+                    loss[i] = (wi * (yhi - yi).abs() / yi.abs().max(eps64)) as f32;
+                }
+            }
+            None => {
+                *hess = None;
+                for i in 0..len {
+                    let yi = y[i];
+                    let yhi = yhat[i];
+                    let y_val = yi as f32;
+                    let diff32 = (yhi as f32) - y_val;
+                    let denom32 = y_val.abs().max(eps32);
+                    let sign = if diff32 > 0.0 {
+                        1.0
+                    } else if diff32 < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    grad[i] = sign / denom32;
+                    loss[i] = ((yhi - yi).abs() / yi.abs().max(eps64)) as f32;
+                }
+            }
+        }
     }
 
     fn requires_batch_evaluation(&self) -> bool {
@@ -157,7 +236,7 @@ mod tests {
         let w = vec![2.0, 0.5];
         let (gw, hw) = loss_fn.gradient(&y, &yhat, Some(&w), None);
         assert_eq!(gw, vec![-1.0, 1.0]);
-        assert!(hw.is_none());
+        assert_eq!(hw, Some(vec![2.0, 0.5]));
     }
 
     #[test]
@@ -168,7 +247,7 @@ mod tests {
         let loss_fn = MapeLoss::default();
         let (g, h, l) = loss_fn.gradient_and_loss(&y, &yhat, Some(&w), None);
         assert_eq!(g, vec![-1.0, 1.0]);
-        assert!(h.is_none());
+        assert_eq!(h, Some(vec![2.0, 0.5]));
         assert_eq!(l, vec![1.0, 0.5]);
     }
 

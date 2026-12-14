@@ -4,11 +4,14 @@ VENV_DIR := .venv
 # Determine the correct activation script path based on the OS
 ifeq ($(OS), Windows_NT)
     VENV_ACTIVATE := $(VENV_DIR)/Scripts/activate
+    PY_TEST_CMD := powershell.exe -ExecutionPolicy Bypass -File scripts/run-python-test-all.ps1
 else
     VENV_ACTIVATE := $(VENV_DIR)/bin/activate
+    PY_TEST_CMD := bash scripts/run-python-test-all.sh
 endif
 
-.PHONY: help venv clean purge build lint py-test rust-test test fmt
+.DEFAULT_GOAL := help
+.PHONY: help venv init clean purge build lint py-test py-test-sh py-test-ps py-test-ps-single rust-test test fmt vendor-r gen-r-docs
 
 # This target ensures the virtual environment exists before any python commands run.
 venv:
@@ -19,7 +22,7 @@ venv:
 
 
 help: ## List all options
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-15s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
 
 init: venv ## Initialise local resources for testing the software
@@ -56,22 +59,28 @@ lint: ## Lint the project using cargo
 	cargo clippy
 
 
-py-test-sh: venv ## Test the projects Python implementation
+py-test: venv ## Test the Python implementation (uses the script matching your OS)
 	@echo "Running Python tests..."
 	@source $(VENV_ACTIVATE) && \
-	    bash scripts/run-python-tests.sh
+	    $(PY_TEST_CMD)
 
 
-py-test-ps: venv ## Test the projects Python implementation
+py-test-sh: venv ## Test the Python implementation with the bash script
 	@echo "Running Python tests..."
 	@source $(VENV_ACTIVATE) && \
-	    powershell.exe -ExecutionPolicy Bypass -File scripts/run-python-tests.ps1
+	    bash scripts/run-python-test-all.sh
 
 
-py-test-ps-single: venv ## Test the projects Python implementation
+py-test-ps: venv ## Test the Python implementation with the PowerShell script
 	@echo "Running Python tests..."
 	@source $(VENV_ACTIVATE) && \
-	    powershell.exe -ExecutionPolicy Bypass -File scripts/run-single-python-test.ps1
+	    powershell.exe -ExecutionPolicy Bypass -File scripts/run-python-test-all.ps1
+
+
+py-test-ps-single: venv ## Run the single Python test defined in scripts/run-python-test-single.ps1
+	@echo "Running a single Python test..."
+	@source $(VENV_ACTIVATE) && \
+	    powershell.exe -ExecutionPolicy Bypass -File scripts/run-python-test-single.ps1
 
 
 rust-test: ## Test the projects Rust implementation
@@ -82,7 +91,7 @@ test: venv ## Test the project and all its implementations
 	@echo "Running both Rust and Python tests..."
 	cargo test
 	@source $(VENV_ACTIVATE) && \
-	    bash scripts/run-python-tests.sh
+	    $(PY_TEST_CMD)
 
 
 fmt: ## Format the project using cargo

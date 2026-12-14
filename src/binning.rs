@@ -181,7 +181,7 @@ pub fn bin_matrix(
     }
 
     cuts.cols = cuts.ends.len();
-    cuts.n_records = cuts.ends.iter().sum();
+    cuts.n_records = cuts.data.len();
 
     let binned_data = bin_matrix_from_cuts(data, &cuts, &missing);
 
@@ -268,7 +268,7 @@ pub fn bin_columnar_matrix(
     }
 
     cuts.cols = cuts.ends.len();
-    cuts.n_records = cuts.ends.iter().sum();
+    cuts.n_records = cuts.data.len();
 
     let binned_data = bin_columnar_matrix_from_cuts(data, &cuts, &missing);
 

@@ -332,6 +332,7 @@ pub struct MissingBranchSplitter {
     pub terminate_missing_features: HashSet<usize>,
     pub missing_node_treatment: MissingNodeTreatment,
     pub force_children_to_bound_parent: bool,
+    pub interaction_constraints: Option<Vec<Vec<usize>>>,
 }
 
 impl MissingBranchSplitter {
@@ -344,6 +345,7 @@ impl MissingBranchSplitter {
         terminate_missing_features: HashSet<usize>,
         missing_node_treatment: MissingNodeTreatment,
         force_children_to_bound_parent: bool,
+        interaction_constraints: Option<Vec<Vec<usize>>>,
     ) -> Self {
         MissingBranchSplitter {
             create_missing_branch: true,
@@ -353,6 +355,7 @@ impl MissingBranchSplitter {
             terminate_missing_features,
             missing_node_treatment,
             force_children_to_bound_parent,
+            interaction_constraints,
         }
     }
 
@@ -420,7 +423,7 @@ impl Splitter for MissingBranchSplitter {
         &self.constraints_map
     }
     fn get_interaction_constraints(&self) -> Option<&Vec<Vec<usize>>> {
-        None
+        self.interaction_constraints.as_ref()
     }
     fn get_allow_missing_splits(&self) -> bool {
         self.allow_missing_splits
@@ -892,6 +895,10 @@ fn best_feature_split_const_hess(
     let split_info = unsafe { split_info_slice.get_mut(feat_idx) };
     split_info.split_gain = -1.0;
 
+    // Bounds inherited from monotonically constrained ancestors apply to every descendant,
+    // so the unconstrained fast paths below are only valid for nodes without such bounds.
+    let unbounded = node.lower_bound == f32::NEG_INFINITY && node.upper_bound == f32::INFINITY;
+
     let mut max_gain: Option<f32> = None;
     let mut all_cats: Vec<usize> = Vec::new();
 
@@ -1154,6 +1161,7 @@ fn best_feature_split_const_hess(
     } else if miss_coun_sum == 0
         && miss_grad_sum == 0.0
         && !create_missing_branch
+        && unbounded
         && matches!(constraint, None | Some(Constraint::Unconstrained))
     {
         // ── Fast path: no missing values, unconstrained, impute mode ──
@@ -1309,7 +1317,7 @@ fn best_feature_split_const_hess(
             split_info.missing_node = MissingInfo::Right;
             split_info.generalization = best_generalization;
         }
-    } else if !create_missing_branch && matches!(constraint, None | Some(Constraint::Unconstrained)) {
+    } else if !create_missing_branch && unbounded && matches!(constraint, None | Some(Constraint::Unconstrained)) {
         // ── Fast path: missing present, unconstrained, impute mode ──
         // Inlines weight/gain math and missing-direction logic without
         // function-call overhead per bin.
@@ -1732,6 +1740,10 @@ fn best_feature_split_var_hess(
     let split_info = unsafe { split_info_slice.get_mut(feat_idx) };
     split_info.split_gain = -1.0;
 
+    // Bounds inherited from monotonically constrained ancestors apply to every descendant,
+    // so the unconstrained fast paths below are only valid for nodes without such bounds.
+    let unbounded = node.lower_bound == f32::NEG_INFINITY && node.upper_bound == f32::INFINITY;
+
     let mut max_gain: Option<f32> = None;
     let mut all_cats: Vec<usize> = Vec::new();
 
@@ -2011,6 +2023,7 @@ fn best_feature_split_var_hess(
         && miss_grad_sum == 0.0
         && miss_hess_sum == 0.0
         && !create_missing_branch
+        && unbounded
         && matches!(constraint, None | Some(Constraint::Unconstrained))
     {
         // ── Fast path: no missing values, unconstrained, impute mode ──
@@ -2183,7 +2196,7 @@ fn best_feature_split_var_hess(
             split_info.missing_node = MissingInfo::Right;
             split_info.generalization = best_generalization;
         }
-    } else if !create_missing_branch && matches!(constraint, None | Some(Constraint::Unconstrained)) {
+    } else if !create_missing_branch && unbounded && matches!(constraint, None | Some(Constraint::Unconstrained)) {
         // ── Fast path: missing present, unconstrained, impute mode ──
         let hessian_eps: f32 = 1e-8;
         let mut best_gain: f32 = 0.0;
@@ -2735,7 +2748,7 @@ fn evaluate_impute_split_var_hess(
     right_counts: usize,
     missing_gradient: f32,
     missing_hessian: f32,
-    _missing_counts: usize,
+    missing_counts: usize,
     lower_bound: f32,
     upper_bound: f32,
     _parent_weight: f32,
@@ -2756,9 +2769,11 @@ fn evaluate_impute_split_var_hess(
 
     let mut left_gradient = left_gradient;
     let mut left_hessian = left_hessian;
+    let mut left_counts = left_counts;
 
     let mut right_gradient = right_gradient;
     let mut right_hessian = right_hessian;
+    let mut right_counts = right_counts;
 
     let mut left_weight = constrained_weight(left_gradient, left_hessian, lower_bound, upper_bound, constraint);
     let mut right_weight = constrained_weight(right_gradient, right_hessian, lower_bound, upper_bound, constraint);
@@ -2802,6 +2817,7 @@ fn evaluate_impute_split_var_hess(
             // Missing goes left
             left_gradient += missing_gradient;
             left_hessian += missing_hessian;
+            left_counts += missing_counts;
             left_gain = missing_left_gain;
             left_weight = missing_left_weight;
             missing_info = MissingInfo::Left;
@@ -2809,6 +2825,7 @@ fn evaluate_impute_split_var_hess(
             // Missing goes right
             right_gradient += missing_gradient;
             right_hessian += missing_hessian;
+            right_counts += missing_counts;
             right_gain = missing_right_gain;
             right_weight = missing_right_weight;
             missing_info = MissingInfo::Right;
@@ -3490,6 +3507,7 @@ mod tests {
             terminate_missing_features,
             MissingNodeTreatment::AverageLeafWeight,
             false,
+            None,
         );
 
         assert_eq!(splitter.new_leaves_added(), 2);
@@ -3571,6 +3589,7 @@ mod tests {
             HashSet::new(),
             MissingNodeTreatment::AverageLeafWeight,
             false,
+            None,
         );
 
         // Test update_average_missing_nodes
@@ -3733,6 +3752,7 @@ mod tests {
             HashSet::new(),
             MissingNodeTreatment::AverageLeafWeight,
             false,
+            None,
         );
         use crate::node::Node;
         let mut nodes = HashMap::new();
@@ -3891,6 +3911,7 @@ mod tests {
                 HashSet::from([0]),
                 MissingNodeTreatment::AverageLeafWeight,
                 false,
+                None,
             );
             let n_total = n_missing + n_left + n_right;
             let mut data_vec: Vec<u16> = vec![0; n_total * 2];
@@ -4038,6 +4059,7 @@ mod tests {
             HashSet::from([0]),
             MissingNodeTreatment::AverageLeafWeight,
             false,
+            None,
         );
         assert_eq!(splitter.get_eta(), 0.1);
         assert!(!splitter.get_force_children_to_bound_parent());
