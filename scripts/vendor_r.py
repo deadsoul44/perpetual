@@ -334,9 +334,9 @@ def prune_vendor(vendor_dir):
                 continue
 
             # Delete documentation/text/config files to save space and reduce file count
+            # Note: keep .md files because crates (e.g. rand_core) use include_str!("../README.md")
             if lower_name.endswith(
                 (
-                    ".md",
                     ".txt",
                     ".html",
                     ".pdf",

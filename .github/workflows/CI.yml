@@ -125,9 +125,9 @@ jobs:
     strategy:
       matrix:
         pyversion: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        os: [macos-latest, macos-latest-large]
+        os: [macos-latest, macos-15-intel]
         exclude:
-          - os: macos-latest-large
+          - os: macos-15-intel
             pyversion: "3.15"
     runs-on: ${{ matrix.os }}
     steps:
