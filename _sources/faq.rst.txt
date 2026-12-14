@@ -4,7 +4,7 @@ Frequently Asked Questions
 How do I choose the best budget?
 --------------------------------
 
-Start with the default budget of ``0.5``. If you need higher accuracy and can allocate more training time, increase ``budget`` to ``1.0`` or higher. For rapid prototyping, ``0.1`` to ``0.3`` is often sufficient. Because ``budget`` controls both step size (:math:`\alpha = 10^{-\text{budget}}`) and internal generalization thresholds, increasing ``budget`` monotonically increases model capacity until the internal generalization control automatically halts splitting.
+Start with the default budget of ``0.5``. If you need higher accuracy and can allocate more training time, increase ``budget`` to ``1.0`` or higher (valid values are strictly between ``0`` and ``5``). For rapid prototyping, ``0.1`` to ``0.3`` is often sufficient. Because ``budget`` controls both step size (:math:`\alpha = 10^{-\text{budget}}`) and internal generalization thresholds, increasing ``budget`` monotonically increases model capacity until the internal generalization control automatically halts splitting.
 
 How does Perpetual prevent overfitting without a separate validation set?
 -------------------------------------------------------------------------
@@ -30,13 +30,13 @@ What languages are supported?
 -----------------------------
 
 * **Python**: `perpetual on PyPI <https://pypi.org/project/perpetual/>`_ (:doc:`Python API Reference <api>`)
-* **R**: `perpetual R package <https://perpetual-ml.github.io/perpetual/r/>`_
+* **R**: `perpetual R package <https://deadsoul44.github.io/perpetual/r/>`_
 * **Rust**: `perpetual crate on crates.io <https://crates.io/crates/perpetual>`_ (`docs.rs <https://docs.rs/perpetual>`_)
 
 How can I get help, report issues, or contact the maintainer?
 -------------------------------------------------------------
 
-* **GitHub Issues & Discussions**: `perpetual-ml/perpetual <https://github.com/perpetual-ml/perpetual/issues>`_
+* **GitHub Issues & Discussions**: `deadsoul44/perpetual <https://github.com/deadsoul44/perpetual/issues>`_
 * **Discord**: `Join the Perpetual ML Discord <https://discord.gg/c23eezw379>`_
 * **LinkedIn**: `Perpetual ML on LinkedIn <https://www.linkedin.com/company/perpetual-ml/>`_
 * **Email**: `mutlusims3k@gmail.com <mailto:mutlusims3k@gmail.com>`_

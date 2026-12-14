@@ -59,7 +59,7 @@ Example
 
 A full example demonstrating continual learning and comparing it with retraining is available in the examples directory:
 
-`examples/continual_learning.py <https://github.com/perpetual-ml/perpetual/blob/main/package-python/examples/continual_learning.py>`_
+`examples/continual_learning.py <https://github.com/deadsoul44/perpetual/blob/main/package-python/examples/continual_learning.py>`_
 
 The example simulates a streaming scenario using the California Housing dataset (fetched from sklearn):
 

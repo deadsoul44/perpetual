@@ -22,7 +22,6 @@ Example:
    model = DMLEstimator(
        budget=0.5,
        n_folds=2,
-       objective="SquaredLoss"
    )
 
    model.fit(X, w, y)

@@ -64,5 +64,5 @@ Ranking
 More Examples
 -------------
 
-You can find more examples in the `package-python/examples <https://github.com/perpetual-ml/perpetual/tree/main/package-python/examples>`_ directory on GitHub.
+You can find more examples in the `package-python/examples <https://github.com/deadsoul44/perpetual/tree/main/package-python/examples>`_ directory on GitHub.
 

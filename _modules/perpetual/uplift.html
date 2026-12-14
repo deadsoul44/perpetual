@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>perpetual.uplift &mdash; Perpetual 2.5.0 documentation</title>
+  <title>perpetual.uplift &mdash; Perpetual 2.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=9cdd1368" />
@@ -13,7 +13,7 @@
   
       <script src="../../_static/jquery.js?v=5d32c60e"></script>
       <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../../_static/documentation_options.js?v=3c4615cf"></script>
+      <script src="../../_static/documentation_options.js?v=0a414f3d"></script>
       <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -97,7 +97,11 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing_extensions</span><span class="w"> </span><span class="kn">import</span> <span class="n">Self</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">perpetual.perpetual</span><span class="w"> </span><span class="kn">import</span> <span class="n">UpliftBooster</span> <span class="k">as</span> <span class="n">CrateUpliftBooster</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">perpetual.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">convert_input_array</span><span class="p">,</span> <span class="n">convert_input_frame</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">perpetual.utils</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">convert_input_array</span><span class="p">,</span>
+    <span class="n">convert_input_frame</span><span class="p">,</span>
+    <span class="n">transform_input_frame</span><span class="p">,</span>
+<span class="p">)</span>
 
 
 <div class="viewcode-block" id="UpliftBooster">
@@ -225,6 +229,9 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">max_cat</span> <span class="o">=</span> <span class="n">max_cat</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">interaction_constraints</span> <span class="o">=</span> <span class="n">interaction_constraints</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">seed</span> <span class="o">=</span> <span class="n">seed</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">feature_names_in_</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">n_features_</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">cat_mapping</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">booster</span> <span class="o">=</span> <span class="n">CrateUpliftBooster</span><span class="p">(</span>
             <span class="n">outcome_budget</span><span class="o">=</span><span class="n">outcome_budget</span><span class="p">,</span>
@@ -251,6 +258,19 @@
         <span class="p">)</span></div>
 
 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_resolve_feature_indices</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">features</span><span class="p">:</span> <span class="nb">list</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="nb">set</span><span class="p">]:</span>
+        <span class="n">mc</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">monotone_constraints</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">monotone_constraints</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                <span class="n">idx</span> <span class="o">=</span> <span class="n">k</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="k">else</span> <span class="n">features</span><span class="o">.</span><span class="n">index</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
+                <span class="n">mc</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">v</span>
+        <span class="n">tmf</span><span class="p">:</span> <span class="nb">set</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">terminate_missing_features</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">terminate_missing_features</span><span class="p">:</span>
+                <span class="n">idx</span> <span class="o">=</span> <span class="n">k</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="k">else</span> <span class="n">features</span><span class="o">.</span><span class="n">index</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
+                <span class="n">tmf</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">idx</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">mc</span><span class="p">,</span> <span class="n">tmf</span>
+
 <div class="viewcode-block" id="UpliftBooster.fit">
 <a class="viewcode-back" href="../../api.html#perpetual.uplift.UpliftBooster.fit">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">fit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">X</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Self</span><span class="p">:</span>
@@ -268,9 +288,36 @@
 <span class="sd">        """</span>
         <span class="c1"># Feature conversion</span>
         <span class="n">features_</span><span class="p">,</span> <span class="n">flat_data</span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">cols</span><span class="p">,</span> <span class="n">categorical_features_</span><span class="p">,</span> <span class="n">cat_mapping</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">convert_input_frame</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="s2">"auto"</span><span class="p">,</span> <span class="mi">1000</span><span class="p">)</span>
+            <span class="n">convert_input_frame</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">categorical_features</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">max_cat</span><span class="p">)</span>
         <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">feature_names_in_</span> <span class="o">=</span> <span class="n">features_</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">n_features_</span> <span class="o">=</span> <span class="n">cols</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">cat_mapping</span> <span class="o">=</span> <span class="n">cat_mapping</span>
+
+        <span class="n">crate_mc</span><span class="p">,</span> <span class="n">crate_tmf</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_resolve_feature_indices</span><span class="p">(</span><span class="n">features_</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">booster</span> <span class="o">=</span> <span class="n">CrateUpliftBooster</span><span class="p">(</span>
+            <span class="n">outcome_budget</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">outcome_budget</span><span class="p">,</span>
+            <span class="n">propensity_budget</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">propensity_budget</span><span class="p">,</span>
+            <span class="n">effect_budget</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">effect_budget</span><span class="p">,</span>
+            <span class="n">max_bin</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">max_bin</span><span class="p">,</span>
+            <span class="n">num_threads</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">num_threads</span><span class="p">,</span>
+            <span class="n">monotone_constraints</span><span class="o">=</span><span class="n">crate_mc</span><span class="p">,</span>
+            <span class="n">interaction_constraints</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">interaction_constraints</span><span class="p">,</span>
+            <span class="n">force_children_to_bound_parent</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">force_children_to_bound_parent</span><span class="p">,</span>
+            <span class="n">missing</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">missing</span><span class="p">,</span>
+            <span class="n">allow_missing_splits</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">allow_missing_splits</span><span class="p">,</span>
+            <span class="n">create_missing_branch</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">create_missing_branch</span><span class="p">,</span>
+            <span class="n">terminate_missing_features</span><span class="o">=</span><span class="n">crate_tmf</span><span class="p">,</span>
+            <span class="n">missing_node_treatment</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">missing_node_treatment</span><span class="p">,</span>
+            <span class="n">log_iterations</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">log_iterations</span><span class="p">,</span>
+            <span class="n">seed</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">seed</span><span class="p">,</span>
+            <span class="n">reset</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">reset</span><span class="p">,</span>
+            <span class="n">categorical_features</span><span class="o">=</span><span class="n">categorical_features_</span><span class="p">,</span>
+            <span class="n">timeout</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">timeout</span><span class="p">,</span>
+            <span class="n">iteration_limit</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">iteration_limit</span><span class="p">,</span>
+            <span class="n">memory_limit</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">memory_limit</span><span class="p">,</span>
+            <span class="n">stopping_rounds</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">stopping_rounds</span><span class="p">,</span>
+        <span class="p">)</span>
 
         <span class="c1"># Treatment conversion</span>
         <span class="n">w_arr</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">(</span><span class="n">w</span><span class="p">)</span>
@@ -301,7 +348,13 @@
 <span class="sd">        cate : ndarray</span>
 <span class="sd">            Predicted Conditional Average Treatment Effect.</span>
 <span class="sd">        """</span>
-        <span class="n">features_</span><span class="p">,</span> <span class="n">flat_data</span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">cols</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">convert_input_frame</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="s2">"auto"</span><span class="p">,</span> <span class="mi">1000</span><span class="p">)</span>
+        <span class="n">_</span><span class="p">,</span> <span class="n">flat_data</span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">cols</span> <span class="o">=</span> <span class="n">transform_input_frame</span><span class="p">(</span>
+            <span class="n">X</span><span class="p">,</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"cat_mapping"</span><span class="p">,</span> <span class="p">{})</span>
+        <span class="p">)</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"n_features_"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="ow">and</span> <span class="n">cols</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">n_features_</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Columns mismatch: the data has </span><span class="si">{</span><span class="n">cols</span><span class="si">}</span><span class="s2"> features, but the model was fitted with </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">n_features_</span><span class="si">}</span><span class="s2"> features."</span>
+            <span class="p">)</span>
 
         <span class="n">preds</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">booster</span><span class="o">.</span><span class="n">predict</span><span class="p">(</span><span class="n">flat_data</span><span class="p">,</span> <span class="n">rows</span><span class="p">,</span> <span class="n">cols</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">preds</span></div>
@@ -324,6 +377,9 @@
         <span class="n">obj</span><span class="o">.</span><span class="n">outcome_budget</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">obj</span><span class="o">.</span><span class="n">propensity_budget</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="n">obj</span><span class="o">.</span><span class="n">effect_budget</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">feature_names_in_</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">n_features_</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">cat_mapping</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="k">return</span> <span class="n">obj</span></div>
 </div>
 

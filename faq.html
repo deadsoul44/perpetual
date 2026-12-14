@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Frequently Asked Questions &mdash; Perpetual 2.5.0 documentation</title>
+  <title>Frequently Asked Questions &mdash; Perpetual 2.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="_static/custom.css?v=9cdd1368" />
@@ -14,7 +14,7 @@
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3c4615cf"></script>
+      <script src="_static/documentation_options.js?v=0a414f3d"></script>
       <script src="_static/doctools.js?v=fd6eb6e6"></script>
       <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -101,7 +101,7 @@
 <h1>Frequently Asked Questions<a class="headerlink" href="#frequently-asked-questions" title="Link to this heading"></a></h1>
 <section id="how-do-i-choose-the-best-budget">
 <h2>How do I choose the best budget?<a class="headerlink" href="#how-do-i-choose-the-best-budget" title="Link to this heading"></a></h2>
-<p>Start with the default budget of <code class="docutils literal notranslate"><span class="pre">0.5</span></code>. If you need higher accuracy and can allocate more training time, increase <code class="docutils literal notranslate"><span class="pre">budget</span></code> to <code class="docutils literal notranslate"><span class="pre">1.0</span></code> or higher. For rapid prototyping, <code class="docutils literal notranslate"><span class="pre">0.1</span></code> to <code class="docutils literal notranslate"><span class="pre">0.3</span></code> is often sufficient. Because <code class="docutils literal notranslate"><span class="pre">budget</span></code> controls both step size (<span class="math notranslate nohighlight">\(\alpha = 10^{-\text{budget}}\)</span>) and internal generalization thresholds, increasing <code class="docutils literal notranslate"><span class="pre">budget</span></code> monotonically increases model capacity until the internal generalization control automatically halts splitting.</p>
+<p>Start with the default budget of <code class="docutils literal notranslate"><span class="pre">0.5</span></code>. If you need higher accuracy and can allocate more training time, increase <code class="docutils literal notranslate"><span class="pre">budget</span></code> to <code class="docutils literal notranslate"><span class="pre">1.0</span></code> or higher (valid values are strictly between <code class="docutils literal notranslate"><span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">5</span></code>). For rapid prototyping, <code class="docutils literal notranslate"><span class="pre">0.1</span></code> to <code class="docutils literal notranslate"><span class="pre">0.3</span></code> is often sufficient. Because <code class="docutils literal notranslate"><span class="pre">budget</span></code> controls both step size (<span class="math notranslate nohighlight">\(\alpha = 10^{-\text{budget}}\)</span>) and internal generalization thresholds, increasing <code class="docutils literal notranslate"><span class="pre">budget</span></code> monotonically increases model capacity until the internal generalization control automatically halts splitting.</p>
 </section>
 <section id="how-does-perpetual-prevent-overfitting-without-a-separate-validation-set">
 <h2>How does Perpetual prevent overfitting without a separate validation set?<a class="headerlink" href="#how-does-perpetual-prevent-overfitting-without-a-separate-validation-set" title="Link to this heading"></a></h2>
@@ -123,14 +123,14 @@
 <h2>What languages are supported?<a class="headerlink" href="#what-languages-are-supported" title="Link to this heading"></a></h2>
 <ul class="simple">
 <li><p><strong>Python</strong>: <a class="reference external" href="https://pypi.org/project/perpetual/">perpetual on PyPI</a> (<a class="reference internal" href="api.html"><span class="doc">Python API Reference</span></a>)</p></li>
-<li><p><strong>R</strong>: <a class="reference external" href="https://perpetual-ml.github.io/perpetual/r/">perpetual R package</a></p></li>
+<li><p><strong>R</strong>: <a class="reference external" href="https://deadsoul44.github.io/perpetual/r/">perpetual R package</a></p></li>
 <li><p><strong>Rust</strong>: <a class="reference external" href="https://crates.io/crates/perpetual">perpetual crate on crates.io</a> (<a class="reference external" href="https://docs.rs/perpetual">docs.rs</a>)</p></li>
 </ul>
 </section>
 <section id="how-can-i-get-help-report-issues-or-contact-the-maintainer">
 <h2>How can I get help, report issues, or contact the maintainer?<a class="headerlink" href="#how-can-i-get-help-report-issues-or-contact-the-maintainer" title="Link to this heading"></a></h2>
 <ul class="simple">
-<li><p><strong>GitHub Issues &amp; Discussions</strong>: <a class="reference external" href="https://github.com/perpetual-ml/perpetual/issues">perpetual-ml/perpetual</a></p></li>
+<li><p><strong>GitHub Issues &amp; Discussions</strong>: <a class="reference external" href="https://github.com/deadsoul44/perpetual/issues">deadsoul44/perpetual</a></p></li>
 <li><p><strong>Discord</strong>: <a class="reference external" href="https://discord.gg/c23eezw379">Join the Perpetual ML Discord</a></p></li>
 <li><p><strong>LinkedIn</strong>: <a class="reference external" href="https://www.linkedin.com/company/perpetual-ml/">Perpetual ML on LinkedIn</a></p></li>
 <li><p><strong>Email</strong>: <a class="reference external" href="mailto:mutlusims3k&#37;&#52;&#48;gmail&#46;com">mutlusims3k<span>&#64;</span>gmail<span>&#46;</span>com</a></p></li>

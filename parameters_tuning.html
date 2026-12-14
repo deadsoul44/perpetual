@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Parameters Tuning &mdash; Perpetual 2.5.0 documentation</title>
+  <title>Parameters Tuning &mdash; Perpetual 2.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="_static/custom.css?v=9cdd1368" />
@@ -14,7 +14,7 @@
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3c4615cf"></script>
+      <script src="_static/documentation_options.js?v=0a414f3d"></script>
       <script src="_static/doctools.js?v=fd6eb6e6"></script>
       <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -101,9 +101,10 @@
 <p>The most important parameter in Perpetual is <code class="docutils literal notranslate"><span class="pre">budget</span></code>.</p>
 <ul class="simple">
 <li><dl class="simple">
-<dt><strong>Budget</strong>: This controls the complexity and predictive power of the model.</dt><dd><ul>
-<li><p>A higher budget (e.g., &gt; 1.0) will result in more trees and potentially higher accuracy but longer training time.</p></li>
-<li><p>A lower budget (default 0.5) is usually sufficient for most tasks.</p></li>
+<dt><strong>Budget</strong>: A finite value strictly between <code class="docutils literal notranslate"><span class="pre">0</span></code> and <code class="docutils literal notranslate"><span class="pre">5</span></code> that controls the complexity and predictive power of the model.</dt><dd><ul>
+<li><p>A higher budget (e.g., <code class="docutils literal notranslate"><span class="pre">1.0</span></code>–<code class="docutils literal notranslate"><span class="pre">2.0</span></code>) will result in more trees and potentially higher accuracy but longer training time.</p></li>
+<li><p>A lower budget (default <code class="docutils literal notranslate"><span class="pre">0.5</span></code>) is usually sufficient for most tasks.</p></li>
+<li><p>Values outside <code class="docutils literal notranslate"><span class="pre">(0,</span> <span class="pre">5)</span></code> are rejected because the stopping criterion derived from the budget is only defined in that range.</p></li>
 </ul>
 </dd>
 </dl>

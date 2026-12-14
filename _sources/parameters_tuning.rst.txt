@@ -8,9 +8,10 @@ The Budget Parameter
 
 The most important parameter in Perpetual is ``budget``.
 
-* **Budget**: This controls the complexity and predictive power of the model. 
-    * A higher budget (e.g., > 1.0) will result in more trees and potentially higher accuracy but longer training time.
-    * A lower budget (default 0.5) is usually sufficient for most tasks.
+* **Budget**: A finite value strictly between ``0`` and ``5`` that controls the complexity and predictive power of the model.
+    * A higher budget (e.g., ``1.0``–``2.0``) will result in more trees and potentially higher accuracy but longer training time.
+    * A lower budget (default ``0.5``) is usually sufficient for most tasks.
+    * Values outside ``(0, 5)`` are rejected because the stopping criterion derived from the budget is only defined in that range.
 
 How it works
 ------------

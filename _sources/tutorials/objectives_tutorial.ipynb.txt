@@ -10,7 +10,7 @@
     "Some objectives require specific hyperparameters to be passed as keyword arguments. The objective parameter allows us to fine-tune the loss function without changing the core boosting algorithm.\n",
     "\n",
     "We will cover the following objectives:\n",
-    "- `SquaredLoss` (default)\n",
+    "- `SquaredLoss`\n",
     "- `QuantileLoss` (requires `quantile`)\n",
     "- `AdaptiveHuberLoss` (requires `quantile`)\n",
     "- `HuberLoss` (requires `delta`)\n",

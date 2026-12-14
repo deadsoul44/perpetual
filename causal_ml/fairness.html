@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Fairness and Algorithmic Bias &mdash; Perpetual 2.5.0 documentation</title>
+  <title>Fairness and Algorithmic Bias &mdash; Perpetual 2.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=9cdd1368" />
@@ -14,7 +14,7 @@
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=3c4615cf"></script>
+      <script src="../_static/documentation_options.js?v=0a414f3d"></script>
       <script src="../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -105,7 +105,7 @@
 <p>When deploying machine learning models in sensitive domains (like lending, hiring, or criminal justice), it is crucial to ensure that the model’s predictions are fair and unbiased with respect to protected attributes (e.g., race, gender, age).</p>
 <section id="fairclassifier">
 <h2>FairClassifier<a class="headerlink" href="#fairclassifier" title="Link to this heading"></a></h2>
-<p>The <code class="xref py py-class docutils literal notranslate"><span class="pre">fairness.FairClassifier</span></code> enforces fairness constraints natively during the boosting process. It supports definitions of fairness such as Demographic Parity or Equalized Odds, by regularizing the splits that would disproportionately impact the protected group.</p>
+<p>The <code class="xref py py-class docutils literal notranslate"><span class="pre">fairness.FairClassifier</span></code> adds a fairness penalty to the log-loss gradient during the boosting process. It supports definitions of fairness such as Demographic Parity or Equalized Odds, by penalizing the dependence of the predictions on the protected attribute (and, for Equalized Odds, within each class of the true label). The penalty reduces the disparity but does not guarantee that a fairness metric is satisfied, so always measure the resulting fairness metrics.</p>
 <p>Example:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">perpetual.fairness</span><span class="w"> </span><span class="kn">import</span> <span class="n">FairClassifier</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
@@ -120,7 +120,7 @@
 
 <span class="n">model</span><span class="o">.</span><span class="n">fit</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
 
-<span class="c1"># Predictions will be constrained to satisfy the fairness metric</span>
+<span class="c1"># Predictions are regularized towards the fairness metric (strength set by lam)</span>
 <span class="n">y_pred</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">predict</span><span class="p">(</span><span class="n">X_test</span><span class="p">)</span>
 </pre></div>
 </div>

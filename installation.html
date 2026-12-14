@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Installation &mdash; Perpetual 2.5.0 documentation</title>
+  <title>Installation &mdash; Perpetual 2.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="_static/custom.css?v=9cdd1368" />
@@ -14,7 +14,7 @@
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=3c4615cf"></script>
+      <script src="_static/documentation_options.js?v=0a414f3d"></script>
       <script src="_static/doctools.js?v=fd6eb6e6"></script>
       <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -115,8 +115,9 @@
 <li><p>pandas: Enables support for training directly on Pandas DataFrames.</p></li>
 <li><p>polars: Enables zero-copy training support for Polars DataFrames.</p></li>
 <li><p>scikit-learn: Provides a scikit-learn compatible wrapper interface.</p></li>
-<li><p>xgboost: Enables saving and loading models in XGBoost format for interoperability.</p></li>
-<li><p>onnxruntime: Enables exporting and loading models in ONNX standard format.</p></li>
+<li><p>xgboost: Lets you load models exported with <code class="docutils literal notranslate"><span class="pre">save_as_xgboost</span></code> in XGBoost for interoperability.</p></li>
+<li><p>onnx: Required to export models in ONNX standard format with <code class="docutils literal notranslate"><span class="pre">save_as_onnx</span></code>.</p></li>
+<li><p>onnxruntime: Lets you run inference with exported ONNX models.</p></li>
 </ul>
 </section>
 </section>

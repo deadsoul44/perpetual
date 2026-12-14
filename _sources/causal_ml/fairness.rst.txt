@@ -7,7 +7,7 @@ When deploying machine learning models in sensitive domains (like lending, hirin
 FairClassifier
 --------------
 
-The :class:`fairness.FairClassifier` enforces fairness constraints natively during the boosting process. It supports definitions of fairness such as Demographic Parity or Equalized Odds, by regularizing the splits that would disproportionately impact the protected group.
+The :class:`fairness.FairClassifier` adds a fairness penalty to the log-loss gradient during the boosting process. It supports definitions of fairness such as Demographic Parity or Equalized Odds, by penalizing the dependence of the predictions on the protected attribute (and, for Equalized Odds, within each class of the true label). The penalty reduces the disparity but does not guarantee that a fairness metric is satisfied, so always measure the resulting fairness metrics.
 
 Example:
 
@@ -26,7 +26,7 @@ Example:
 
    model.fit(X, y)
 
-   # Predictions will be constrained to satisfy the fairness metric
+   # Predictions are regularized towards the fairness metric (strength set by lam)
    y_pred = model.predict(X_test)
 
 Tutorials

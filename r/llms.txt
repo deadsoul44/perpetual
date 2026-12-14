@@ -1,7 +1,7 @@
 # Perpetual
 
 ![Perpetual
-Logo](https://github.com/perpetual-ml/perpetual/raw/main/resources/perp_logo.png)
+Logo](https://github.com/deadsoul44/perpetual/raw/main/resources/perp_logo.png)
 
 [![Python
 Versions](https://img.shields.io/pypi/pyversions/perpetual.svg?logo=python&logoColor=white)](https://pypi.org/project/perpetual)
@@ -12,7 +12,7 @@ Version](https://img.shields.io/conda/v/conda-forge/perpetual?label=conda-forge&
 [![Crates.io
 Version](https://img.shields.io/crates/v/perpetual?logo=rust&logoColor=white)](https://crates.io/crates/perpetual)
 [![R-Universe
-status](https://img.shields.io/badge/dynamic/json?url=https://perpetual-ml.r-universe.dev/api/packages/perpetual&query=$.Version&label=r-universe&logo=R&logoColor=white&color=brightgreen)](https://perpetual-ml.r-universe.dev/perpetual)
+status](https://img.shields.io/badge/dynamic/json?url=https://deadsoul44.r-universe.dev/api/packages/perpetual&query=$.Version&label=r-universe&logo=R&logoColor=white&color=brightgreen)](https://deadsoul44.r-universe.dev/perpetual)
 [![Static
 Badge](https://img.shields.io/badge/join-discord-blue?logo=discord)](https://discord.gg/AyUK7rr6wy)
 [![PyPI -
@@ -20,12 +20,12 @@ Downloads](https://img.shields.io/pypi/dm/perpetual?logo=pypi)](https://pypi.org
 [![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit&logoColor=white)](https://github.com/pre-commit/pre-commit)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Python
-Coverage](https://img.shields.io/codecov/c/github/perpetual-ml/perpetual?flag=python&label=codecov%20python)](https://app.codecov.io/gh/perpetual-ml/perpetual)
+Coverage](https://img.shields.io/codecov/c/github/deadsoul44/perpetual?flag=python&label=codecov%20python)](https://app.codecov.io/gh/deadsoul44/perpetual)
 [![Rust
-Coverage](https://img.shields.io/codecov/c/github/perpetual-ml/perpetual?flag=rust&label=codecov%20rust)](https://app.codecov.io/gh/perpetual-ml/perpetual)
+Coverage](https://img.shields.io/codecov/c/github/deadsoul44/perpetual?flag=rust&label=codecov%20rust)](https://app.codecov.io/gh/deadsoul44/perpetual)
 [![R
-Coverage](https://img.shields.io/codecov/c/github/perpetual-ml/perpetual?flag=r&label=codecov%20r)](https://app.codecov.io/gh/perpetual-ml/perpetual)
-[![License](https://img.shields.io/github/license/perpetual-ml/perpetual)](https://github.com/perpetual-ml/perpetual/blob/main/LICENSE)
+Coverage](https://img.shields.io/codecov/c/github/deadsoul44/perpetual?flag=r&label=codecov%20r)](https://app.codecov.io/gh/deadsoul44/perpetual)
+[![License](https://img.shields.io/github/license/deadsoul44/perpetual)](https://github.com/deadsoul44/perpetual/blob/main/LICENSE)
 
 PerpetualBooster is a gradient boosting machine (GBM) that doesn’t need
 hyperparameter optimization unlike other GBMs. Similar to AutoML
@@ -79,10 +79,11 @@ Python and R.
 - `pandas`: Enables support for training directly on Pandas DataFrames.
 - `polars`: Enables zero-copy training support for Polars DataFrames.
 - `scikit-learn`: Provides a scikit-learn compatible wrapper interface.
-- `xgboost`: Enables saving and loading models in XGBoost format for
-  interoperability.
-- `onnxruntime`: Enables exporting and loading models in ONNX standard
-  format.
+- `xgboost`: Lets you load models exported with `save_as_xgboost` in
+  XGBoost for interoperability.
+- `onnx`: Required to export models in ONNX standard format with
+  `save_as_onnx`.
+- `onnxruntime`: Lets you run inference with exported ONNX models.
 
 ## Usage
 
@@ -124,7 +125,7 @@ dataset (classification):
 | 1.0 | 100 | 0.944 | 0.945 | 91x | 184x |
 
 The results can be reproduced using the scripts in the
-[examples](https://github.com/perpetual-ml/perpetual/tree/main/package-python/examples)
+[examples](https://github.com/deadsoul44/perpetual/tree/main/package-python/examples)
 folder.
 
 ### PerpetualBooster vs. AutoGluon
@@ -185,7 +186,7 @@ fork](https://github.com/deadsoul44/automlbenchmark).
 ## Contribution
 
 Contributions are welcome. Check
-[CONTRIBUTING.md](https://github.com/perpetual-ml/perpetual/blob/main/CONTRIBUTING.md)
+[CONTRIBUTING.md](https://github.com/deadsoul44/perpetual/blob/main/CONTRIBUTING.md)
 for the guideline.
 
 ## Paper
@@ -193,45 +194,45 @@ for the guideline.
 PerpetualBooster prevents overfitting with a generalization algorithm.
 The paper is work-in-progress to explain how the algorithm works. Check
 our
-[documentation](https://perpetual-ml.github.io/perpetual/architecture.html#how-perpetual-works)
+[documentation](https://deadsoul44.github.io/perpetual/architecture.html#perpetualbooster-algorithm-how-it-works)
 for a high level introduction to the algorithm.
 
 # Package index
 
 ## Model Training
 
-- [`perpetual()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual.md)
+- [`perpetual()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual.md)
   : Train a PerpetualBooster model
-- [`PerpetualBooster`](https://perpetual-ml.github.io/perpetual/r/reference/PerpetualBooster.md)
+- [`PerpetualBooster`](https://deadsoul44.github.io/perpetual/r/reference/PerpetualBooster.md)
   : PerpetualBooster
 
 ## Prediction and Interpretation
 
-- [`predict(`*`<PerpetualBooster>`*`)`](https://perpetual-ml.github.io/perpetual/r/reference/predict.PerpetualBooster.md)
+- [`predict(`*`<PerpetualBooster>`*`)`](https://deadsoul44.github.io/perpetual/r/reference/predict.PerpetualBooster.md)
   : Predict using a PerpetualBooster model
-- [`print(`*`<PerpetualBooster>`*`)`](https://perpetual-ml.github.io/perpetual/r/reference/print.PerpetualBooster.md)
+- [`print(`*`<PerpetualBooster>`*`)`](https://deadsoul44.github.io/perpetual/r/reference/print.PerpetualBooster.md)
   : Print PerpetualBooster
-- [`perpetual_importance()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_importance.md)
+- [`perpetual_importance()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_importance.md)
   : Get feature importance
 
 ## Calibration
 
-- [`perpetual_calibrate()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_calibrate.md)
+- [`perpetual_calibrate()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_calibrate.md)
   : Calibrate a PerpetualBooster model
 
 ## Serialization
 
-- [`perpetual_save()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_save.md)
+- [`perpetual_save()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_save.md)
   : Save a PerpetualBooster model
-- [`perpetual_load()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_load.md)
+- [`perpetual_load()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_load.md)
   : Load a PerpetualBooster model
-- [`perpetual_to_json()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_to_json.md)
+- [`perpetual_to_json()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_to_json.md)
   : Dump model to JSON string
 
 ## Model Inspection
 
-- [`perpetual_n_trees()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_n_trees.md)
+- [`perpetual_n_trees()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_n_trees.md)
   : Get the number of trees in the model
-- [`perpetual_base_score()`](https://perpetual-ml.github.io/perpetual/r/reference/perpetual_base_score.md)
+- [`perpetual_base_score()`](https://deadsoul44.github.io/perpetual/r/reference/perpetual_base_score.md)
   : Get the base score of the model
 

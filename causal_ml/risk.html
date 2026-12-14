@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Regulatory Risk &amp; Interpretability &mdash; Perpetual 2.5.0 documentation</title>
+  <title>Regulatory Risk &amp; Interpretability &mdash; Perpetual 2.6.1 documentation</title>
       <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=9cdd1368" />
@@ -14,7 +14,7 @@
   
       <script src="../_static/jquery.js?v=5d32c60e"></script>
       <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../_static/documentation_options.js?v=3c4615cf"></script>
+      <script src="../_static/documentation_options.js?v=0a414f3d"></script>
       <script src="../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -114,8 +114,11 @@
 <span class="c1"># model is a fitted PerpetualBooster</span>
 <span class="n">engine</span> <span class="o">=</span> <span class="n">PerpetualRiskEngine</span><span class="p">(</span><span class="n">model</span><span class="p">)</span>
 
-<span class="c1"># threshold for approval (e.g., probability of default &lt; 0.2)</span>
-<span class="n">reasons</span> <span class="o">=</span> <span class="n">engine</span><span class="o">.</span><span class="n">generate_reason_codes</span><span class="p">(</span><span class="n">X_applicants</span><span class="p">,</span> <span class="n">threshold</span><span class="o">=</span><span class="mf">0.2</span><span class="p">)</span>
+<span class="c1"># threshold for approval (e.g., probability of default &lt; 0.2), so applicants</span>
+<span class="c1"># whose score is *higher* than the threshold are rejected</span>
+<span class="n">reasons</span> <span class="o">=</span> <span class="n">engine</span><span class="o">.</span><span class="n">generate_reason_codes</span><span class="p">(</span>
+    <span class="n">X_applicants</span><span class="p">,</span> <span class="n">threshold</span><span class="o">=</span><span class="mf">0.2</span><span class="p">,</span> <span class="n">rejection_direction</span><span class="o">=</span><span class="s2">"higher"</span>
+<span class="p">)</span>
 
 <span class="c1"># reasons[i] contains top N negative contributors for rejected applicants</span>
 </pre></div>
