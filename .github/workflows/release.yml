@@ -38,7 +38,7 @@ jobs:
           command: build
           args: --release --strip --interpreter python --manifest-path package-python/Cargo.toml --out dist --sdist
       - name: Save Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-windows-${{ matrix.pyversion }}
           path: dist
@@ -77,7 +77,7 @@ jobs:
           command: build
           args: --release --strip --interpreter python --manifest-path package-python/Cargo.toml --out dist --sdist
       - name: Save Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.os }}-${{ matrix.pyversion }}
           path: dist
@@ -113,7 +113,7 @@ jobs:
           command: build
           args: --release --strip --interpreter python${{ matrix.pyversion }} --manifest-path package-python/Cargo.toml --out dist --sdist
       - name: Save Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-${{ matrix.pyversion }}
           path: dist
@@ -148,7 +148,7 @@ jobs:
           command: build
           args: --release --strip --interpreter python${{ matrix.pyversion }} --manifest-path package-python/Cargo.toml --out dist --sdist
       - name: Save Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist-linux-arm-${{ matrix.pyversion }}
           path: dist
