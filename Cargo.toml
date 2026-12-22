@@ -36,7 +36,7 @@ serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 serde = { version = "1.0.228", features = ["derive"] }
 log = "0.4.29"
 rand = "0.10.0"
-sysinfo = "0.38.3"
+sysinfo = "0.40.5"
 
 [dev-dependencies]
 approx = "0.5.1"
