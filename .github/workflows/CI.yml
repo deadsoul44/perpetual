@@ -11,7 +11,7 @@ jobs:
   prepare-resources:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup Python
@@ -52,7 +52,7 @@ jobs:
         pyversion: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     runs-on: "windows-latest"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup uv
@@ -131,7 +131,7 @@ jobs:
             pyversion: "3.15"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup uv
@@ -206,7 +206,7 @@ jobs:
       matrix:
         pyversion: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup uv
@@ -282,7 +282,7 @@ jobs:
       matrix:
         pyversion: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup uv
@@ -354,7 +354,7 @@ jobs:
     needs: prepare-resources
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup uv
@@ -425,7 +425,7 @@ jobs:
       PERPETUAL_REQ_RESOURCES: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
