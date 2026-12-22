@@ -1,6 +1,6 @@
 //! Hinge Loss objective for binary classification.
+use crate::metrics::evaluation::Metric;
 use crate::objective::ObjectiveFunction;
-use crate::{metrics::evaluation::Metric, utils::fast_sum};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Debug, Deserialize, Serialize, Clone)]
@@ -48,10 +48,10 @@ impl ObjectiveFunction for HingeLoss {
         let mut g = Vec::with_capacity(len);
         let mut h = Vec::with_capacity(len);
 
-        // Hinge loss is piece-wise linear:
-        // gradient is -y_bin if y_bin * yhat < 1, else 0.
-        // hessian is 0 everywhere except undefined at 1. We use a smoothed approximation or a tiny constant.
-        let h_val = 1e-6_f32;
+        // Hinge loss is piece-wise linear: subgradient is -y_bin if y_bin * yhat < 1, else 0.
+        // Using unit pseudo-hessian 1.0 (matching L1 / Quantile subgradient boosting) yields
+        // bounded step sizes in [-eta, +eta] instead of 1e6 explosions.
+        let h_val = 1.0_f32;
 
         match sample_weight {
             Some(w) => {
@@ -86,6 +86,9 @@ impl ObjectiveFunction for HingeLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
         let mean_y = match sample_weight {
             Some(w) => {
                 let mut ytot: f64 = 0.;
@@ -94,16 +97,11 @@ impl ObjectiveFunction for HingeLoss {
                     ytot += w[i] * if y[i] > 0.0 { 1.0 } else { 0.0 };
                     ntot += w[i];
                 }
-                ytot / ntot
+                if ntot <= 0.0 { 0.5 } else { ytot / ntot }
             }
             None => {
-                let ytot = fast_sum(
-                    &y.iter()
-                        .map(|&yi| if yi > 0.0 { 1.0 } else { 0.0 })
-                        .collect::<Vec<f64>>(),
-                );
-                let ntot = y.len() as f64;
-                ytot / ntot
+                let pos = y.iter().filter(|&&yi| yi > 0.0).count() as f64;
+                pos / (y.len() as f64)
             }
         };
         if mean_y > 0.5 {
@@ -116,7 +114,61 @@ impl ObjectiveFunction for HingeLoss {
     }
 
     fn default_metric(&self) -> Metric {
-        Metric::LogLoss
+        Metric::AUC
+    }
+
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut grad = vec![0.0; len];
+        let mut hess = Some(vec![0.0; len]);
+        let mut loss = vec![0.0; len];
+        self.gradient_and_loss_into(y, yhat, sample_weight, group, &mut grad, &mut hess, &mut loss);
+        (grad, hess, loss)
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
+        match sample_weight {
+            Some(w) => {
+                for i in 0..len {
+                    let y_bin = if y[i] > 0.0 { 1.0_f64 } else { -1.0_f64 };
+                    let diff = 1.0 - y_bin * yhat[i];
+                    let w_i = w[i];
+                    let w32 = w_i as f32;
+                    grad[i] = if diff > 0.0 { (-y_bin as f32) * w32 } else { 0.0 };
+                    h[i] = w32;
+                    loss[i] = (if diff > 0.0 { diff * w_i } else { 0.0 }) as f32;
+                }
+            }
+            None => {
+                for i in 0..len {
+                    let y_bin = if y[i] > 0.0 { 1.0_f64 } else { -1.0_f64 };
+                    let diff = 1.0 - y_bin * yhat[i];
+                    grad[i] = if diff > 0.0 { -y_bin as f32 } else { 0.0 };
+                    h[i] = 1.0;
+                    loss[i] = (if diff > 0.0 { diff } else { 0.0 }) as f32;
+                }
+            }
+        }
     }
 
     fn requires_batch_evaluation(&self) -> bool {
@@ -177,13 +229,13 @@ mod tests {
         // grad[0]: y_bin*yhat = 0.5 < 1 -> -y_bin = -1.0
         // grad[1]: y_bin*yhat = -1 * 2 = -2 < 1 -> -y_bin = 1.0
         assert_eq!(g, vec![-1.0, 1.0]);
-        assert_eq!(h.unwrap(), vec![1e-6, 1e-6]);
+        assert_eq!(h.unwrap(), vec![1.0, 1.0]);
 
         // Weighted
         let w = vec![2.0, 0.5];
         let (gw, hw) = loss_fn.gradient(&y, &yhat, Some(&w), None);
         assert_eq!(gw, vec![-2.0, 0.5]);
-        assert_eq!(hw.unwrap(), vec![2e-6, 0.5e-6]);
+        assert_eq!(hw.unwrap(), vec![2.0, 0.5]);
 
         // Initial value weighted
         assert_eq!(loss_fn.initial_value(&[1.0, 0.0], Some(&[3.0, 1.0]), None), 1.0);
@@ -198,7 +250,7 @@ mod tests {
         let loss_fn = HingeLoss::default();
         let (g, h, l) = loss_fn.gradient_and_loss(&y, &yhat, None, None);
         assert_eq!(g, vec![-1.0, 1.0]);
-        assert_eq!(h.unwrap(), vec![1e-6, 1e-6]);
+        assert_eq!(h.unwrap(), vec![1.0, 1.0]);
         assert_eq!(l, vec![0.5, 3.0]);
     }
 
@@ -212,7 +264,7 @@ mod tests {
         let mut loss = vec![0.0; 2];
         loss_fn.gradient_and_loss_into(&y, &yhat, None, None, &mut grad, &mut hess, &mut loss);
         assert_eq!(grad, vec![-1.0, 1.0]);
-        assert_eq!(hess.unwrap(), vec![1e-6, 1e-6]);
+        assert_eq!(hess.unwrap(), vec![1.0, 1.0]);
         assert_eq!(loss, vec![0.5, 3.0]);
     }
 

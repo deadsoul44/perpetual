@@ -34,7 +34,7 @@ fn main() {
         let total_leaves: usize = booster
             .get_prediction_trees()
             .iter()
-            .map(|t| t.nodes.values().filter(|n| n.is_leaf).count())
+            .map(|t| t.nodes.iter().filter(|n| n.is_leaf).count())
             .sum();
         let max_depth = booster
             .get_prediction_trees()

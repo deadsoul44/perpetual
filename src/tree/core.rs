@@ -2,9 +2,9 @@
 //!
 //! The core [`Tree`] struct that holds a trained decision tree and the logic
 //! for growing, fitting, and evaluating it.
-use crate::data::Matrix;
+use crate::data::{JaggedMatrix, Matrix};
 use crate::grower::Grower;
-use crate::histogram::{NodeHistogram, update_histogram};
+use crate::histogram::{NodeHistogram, update_histogram_seeded};
 use crate::node::{Node, NodeType, SplittableNode};
 use crate::objective::{Objective, ObjectiveFunction};
 use crate::partial_dependence::tree_partial_dependence;
@@ -27,14 +27,134 @@ pub enum TreeStopper {
     MaxNodes,
 }
 
+/// Custom Serde module that serializes contiguous `Vec<Node>` storage as a JSON
+/// object/map `{"0": node0, "1": node1, ...}` for 100% external JSON compatibility
+/// (`trees_to_dataframe`, `save_as_xgboost`, `save_as_onnx`, R bindings), while
+/// deserializing both JSON maps and JSON arrays into a dense `Vec<Node>`.
+mod serde_nodes_map {
+    use crate::node::Node;
+    use serde::de::{self, MapAccess, SeqAccess, Visitor};
+    use serde::ser::SerializeMap;
+    use serde::{Deserializer, Serializer};
+    use std::collections::HashMap;
+    use std::fmt;
+
+    pub fn serialize<S>(nodes: &[Node], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let live_count = nodes.iter().filter(|n| !n.is_tombstone()).count();
+        let mut map = serializer.serialize_map(Some(live_count))?;
+        for node in nodes {
+            if !node.is_tombstone() {
+                map.serialize_entry(&node.num, node)?;
+            }
+        }
+        map.end()
+    }
+
+    fn compact_pairs(mut pairs: Vec<(usize, Node)>) -> Vec<Node> {
+        pairs.retain(|(_, n)| !n.is_tombstone());
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        pairs.sort_unstable_by_key(|(k, _)| *k);
+        let already_dense = pairs.iter().enumerate().all(|(i, (k, n))| *k == i && n.num == i);
+        if already_dense {
+            return pairs.into_iter().map(|(_, n)| n).collect();
+        }
+        let remap: HashMap<usize, usize> = pairs
+            .iter()
+            .enumerate()
+            .map(|(new_i, (old_k, _))| (*old_k, new_i))
+            .collect();
+        pairs
+            .into_iter()
+            .enumerate()
+            .map(|(new_i, (_, mut node))| {
+                node.num = new_i;
+                node.parent_node = remap.get(&node.parent_node).copied().unwrap_or(0);
+                if !node.is_leaf {
+                    let has_miss = node.has_missing_branch();
+                    node.left_child = remap.get(&node.left_child).copied().unwrap_or(new_i);
+                    node.right_child = remap.get(&node.right_child).copied().unwrap_or(new_i);
+                    if has_miss {
+                        node.missing_node = remap.get(&node.missing_node).copied().unwrap_or(node.right_child);
+                    } else if node.missing_node == pairs_old_key_fallback(node.missing_node, &remap, node.left_child) {
+                        node.missing_node = node.left_child;
+                    } else {
+                        node.missing_node = remap.get(&node.missing_node).copied().unwrap_or(node.right_child);
+                    }
+                } else {
+                    node.left_child = remap.get(&node.left_child).copied().unwrap_or(0);
+                    node.right_child = remap.get(&node.right_child).copied().unwrap_or(0);
+                    node.missing_node = remap.get(&node.missing_node).copied().unwrap_or(0);
+                }
+                node
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn pairs_old_key_fallback(old_missing: usize, remap: &HashMap<usize, usize>, mapped_left: usize) -> usize {
+        if remap.get(&old_missing).copied() == Some(mapped_left) {
+            old_missing
+        } else {
+            usize::MAX
+        }
+    }
+
+    struct NodesVisitor;
+
+    impl<'de> Visitor<'de> for NodesVisitor {
+        type Value = Vec<Node>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a map of node index to Node or a sequence of Nodes")
+        }
+
+        fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+        where
+            M: MapAccess<'de>,
+        {
+            let mut pairs = Vec::with_capacity(access.size_hint().unwrap_or(16));
+            while let Some((key_str, node)) = access.next_entry::<String, Node>()? {
+                let key: usize = key_str.parse().map_err(de::Error::custom)?;
+                pairs.push((key, node));
+            }
+            Ok(compact_pairs(pairs))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut pairs = Vec::with_capacity(seq.size_hint().unwrap_or(16));
+            while let Some(node) = seq.next_element::<Node>()? {
+                let k = if node.is_tombstone() { pairs.len() } else { node.num };
+                pairs.push((k, node));
+            }
+            Ok(compact_pairs(pairs))
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Node>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(NodesVisitor)
+    }
+}
+
 /// A single decision tree in the ensemble.
 ///
-/// Stores nodes in a `HashMap<usize, Node>` keyed by node index
-/// (root = 0), along with tree-level metadata.
+/// Stores nodes contiguously in a `Vec<Node>` indexed by `node.num` (root = 0),
+/// serialized as a JSON map `{"0": ..., "1": ...}` for backward compatibility.
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Tree {
-    /// Map of node index to [`Node`].
-    pub nodes: HashMap<usize, Node>,
+    /// Contiguous vector of [`Node`]s indexed by `node.num`.
+    #[serde(with = "serde_nodes_map")]
+    pub nodes: Vec<Node>,
     /// Reason this tree stopped growing.
     pub stopper: TreeStopper,
     /// Maximum depth of the tree.
@@ -49,6 +169,12 @@ pub struct Tree {
     /// Samples belonging to the same leaf are contiguous.
     #[serde(skip)]
     pub train_index: Vec<usize>,
+    /// Maximum (non-NaN) generalization ratio among the nodes created while
+    /// fitting this tree. Tracked independently of `save_node_stats` so the
+    /// booster's stopping logic is identical whether or not node statistics
+    /// are persisted.
+    #[serde(skip)]
+    pub max_generalization: f32,
 }
 
 impl Default for Tree {
@@ -60,12 +186,13 @@ impl Default for Tree {
 impl Tree {
     pub fn new() -> Self {
         Tree {
-            nodes: HashMap::with_capacity(16),
+            nodes: Vec::with_capacity(16),
             stopper: TreeStopper::Generalization,
             depth: 0,
             n_leaves: 0,
             leaf_bounds: Vec::new(),
             train_index: Vec::new(),
+            max_generalization: 0.0,
         }
     }
 
@@ -83,7 +210,7 @@ impl Tree {
         let mut curr_node_idx = node.parent_node;
 
         // Traverse up
-        while let Some(curr_node) = self.nodes.get(&curr_node_idx) {
+        while let Some(curr_node) = self.nodes.get(curr_node_idx).filter(|n| !n.is_tombstone()) {
             ancestor_features.insert(curr_node.split_feature);
             if curr_node.num == 0 || curr_node.num == curr_node.parent_node {
                 break;
@@ -155,12 +282,17 @@ impl Tree {
         split_info_slice: &mut SplitInfoSlice,
         n_nodes_alloc: usize,
         save_node_stats: bool,
+        cuts: &JaggedMatrix<f64>,
+        seed: u64,
+        loss_decr: &mut [f32],
     ) {
         let mut n_nodes = 1;
         self.n_leaves = 1;
+        self.max_generalization = 0.0;
+        objective_function.sync_adaptive_delta(y, yhat);
 
         let root_hist = unsafe { hist_tree.get_unchecked_mut(0) };
-        update_histogram(
+        update_histogram_seeded(
             root_hist,
             0,
             index.len(),
@@ -169,21 +301,32 @@ impl Tree {
             hess.as_deref(),
             &index,
             col_index,
+            Some(cuts),
             pool,
-            false,
+            seed,
         );
 
         let root_node = create_root_node(&index, grad, hess.as_deref());
-        self.nodes
-            .insert(root_node.num, root_node.as_node(splitter.get_eta(), save_node_stats));
+        self.nodes.clear();
+        self.nodes.push(root_node.as_node(splitter.get_eta(), save_node_stats));
 
         let mut growable = BinaryHeap::<SplittableNode>::default();
 
-        let mut loss_decr = vec![0.0_f32; y.len()];
+        // Reuse the caller-provided buffer instead of allocating per tree.
+        let loss_decr = &mut loss_decr[..y.len()];
+        loss_decr.fill(0.0);
         let mut loss_decr_avg = 0.0_f32;
         let index_length = index.len() as f32;
 
-        let mut leaf_bounds: Vec<(f64, usize, usize)> = Vec::new();
+        // Coupled losses (ranking groups / batch objectives) need the full
+        // current prediction vector of the tree being grown.
+        let coupled_loss = group.is_some() || objective_function.requires_batch_evaluation();
+        let mut y_hat_cur: Option<Vec<f64>> = None;
+        let mut quantile_scratch: Vec<f64> = Vec::new();
+        let mut weighted_quantile_scratch: Vec<(f64, f64)> = Vec::new();
+
+        // (node_num, start_idx, stop_idx); weights are read after clean-up.
+        let mut leaf_node_bounds: Vec<(usize, usize, usize)> = Vec::new();
 
         let children_per_split = if splitter.get_create_missing_branch() { 3 } else { 2 };
         growable.add_node(root_node);
@@ -225,6 +368,7 @@ impl Tree {
                 &mut node,
                 &mut index,
                 col_index,
+                cuts,
                 data,
                 grad,
                 hess.as_deref_mut(),
@@ -234,68 +378,74 @@ impl Tree {
                 cat_index,
                 split_info_slice,
                 allowed.as_ref(),
+                seed,
             );
 
             let n_new_nodes = new_nodes.len();
             if n_new_nodes == 0 {
                 self.n_leaves += 1;
                 // Node couldn't be split — record as leaf
-                let weight = self.nodes.get(&node.num).map(|n| n.weight_value as f64).unwrap_or(0.0);
-                leaf_bounds.push((weight, node.start_idx, node.stop_idx));
+                leaf_node_bounds.push((node.num, node.start_idx, node.stop_idx));
             } else {
-                // self.nodes[n_idx].make_parent_node(node);
-                if let Some(x) = self.nodes.get_mut(&n_idx) {
+                if let Some(x) = self.nodes.get_mut(n_idx) {
                     x.make_parent_node(node, splitter.get_eta());
                 }
                 self.n_leaves += n_new_nodes;
                 n_nodes += n_new_nodes;
 
-                let mut y_buffer = None;
+                for n in &new_nodes {
+                    if let Some(g) = n.stats.as_ref().and_then(|s| s.generalization)
+                        && !g.is_nan()
+                    {
+                        self.max_generalization = self.max_generalization.max(g);
+                    }
+                }
 
-                for n in new_nodes {
-                    let node = n.as_node(splitter.get_eta(), save_node_stats);
+                for mut n in new_nodes {
                     let node_indices = &index[n.start_idx..n.stop_idx];
+                    if let Some(opt_step) = objective_function.optimal_node_step(
+                        y,
+                        yhat,
+                        sample_weight,
+                        node_indices,
+                        &mut quantile_scratch,
+                        &mut weighted_quantile_scratch,
+                    ) && opt_step.is_finite()
+                    {
+                        let clamped = opt_step.clamp(n.lower_bound, n.upper_bound);
+                        let delta_w = clamped - n.weight_value;
+                        n.weight_value = clamped;
+                        if let Some(s) = n.stats.as_mut() {
+                            for fw in &mut s.weights {
+                                *fw = (*fw + delta_w).clamp(n.lower_bound, n.upper_bound);
+                            }
+                        }
+                    }
+                    let node = n.as_node(splitter.get_eta(), save_node_stats);
 
                     if let Some(_tld) = target_loss_decrement {
-                        if group.is_some() {
-                            // TODO: this could be more efficient. e.g. if all the nodes indices are
-                            // in the same group. Currently we compute the loss for all the indices
-                            let y_hat_new = y_buffer.get_or_insert_with(|| vec![0.0; y.len()]);
-                            y_hat_new.copy_from_slice(yhat);
-
-                            for &i in node_indices {
-                                y_hat_new[i] += node.weight_value as f64;
-                            }
-
-                            let loss_new = objective_function.loss(y, y_hat_new, sample_weight, group);
-                            let inv_n = 1.0 / index_length;
-                            let mut delta_sum = 0.0f32;
-                            for &i in node_indices {
-                                let new_decr = loss[i] - loss_new[i];
-                                delta_sum += new_decr - loss_decr[i];
-                                loss_decr[i] = new_decr;
-                            }
+                        let weight_f64 = node.weight_value as f64;
+                        let inv_n = 1.0 / index_length;
+                        if coupled_loss {
+                            // Coupled objectives (softmax ranking groups, global fairness
+                            // penalties): changing the rows of this node changes the loss
+                            // of rows outside it, so account for the whole batch.
+                            let delta_sum = Self::update_coupled_loss(
+                                objective_function,
+                                node_indices,
+                                y,
+                                yhat,
+                                y_hat_cur.get_or_insert_with(|| yhat.to_vec()),
+                                sample_weight,
+                                group,
+                                loss,
+                                loss_decr,
+                                weight_f64,
+                            );
                             loss_decr_avg += delta_sum * inv_n;
                         } else {
-                            // Hoist invariants: cast weight once, precompute reciprocal.
-                            // Split sample_weight branch outside the loop to avoid
-                            // per-iteration branching. Batch delta accumulation.
-                            let weight_f64 = node.weight_value as f64;
-                            let inv_n = 1.0 / index_length;
                             let mut delta_sum = 0.0f32;
-
-                            if objective_function.requires_batch_evaluation() {
-                                delta_sum = self.update_layer_loss_batch(
-                                    objective_function,
-                                    node_indices,
-                                    y,
-                                    yhat,
-                                    sample_weight,
-                                    loss,
-                                    &mut loss_decr,
-                                    weight_f64,
-                                );
-                            } else {
+                            {
                                 match sample_weight {
                                     Some(sw) => {
                                         for &_i in node_indices {
@@ -323,14 +473,21 @@ impl Tree {
                     }
 
                     self.depth = max(self.depth, n.stats.as_ref().map_or(0, |s| s.depth));
-                    let node_weight = node.weight_value as f64;
-                    self.nodes.insert(node.num, node);
+                    let num_idx = node.num;
+                    if num_idx == self.nodes.len() {
+                        self.nodes.push(node);
+                    } else {
+                        if num_idx >= self.nodes.len() {
+                            self.nodes.resize_with(num_idx + 1, Node::tombstone);
+                        }
+                        self.nodes[num_idx] = node;
+                    }
 
                     if !n.is_missing_leaf {
                         growable.add_node(n)
                     } else {
                         // Missing-leaf nodes are terminal — record leaf bounds
-                        leaf_bounds.push((node_weight, n.start_idx, n.stop_idx));
+                        leaf_node_bounds.push((n.num, n.start_idx, n.stop_idx));
                     }
                 }
             }
@@ -339,40 +496,110 @@ impl Tree {
         // Drain remaining growable nodes — they are all leaves (early stop)
         while !growable.is_empty() {
             let remaining = growable.get_next_node();
-            let weight = self
-                .nodes
-                .get(&remaining.num)
-                .map(|n| n.weight_value as f64)
-                .unwrap_or(0.0);
-            leaf_bounds.push((weight, remaining.start_idx, remaining.stop_idx));
+            leaf_node_bounds.push((remaining.num, remaining.start_idx, remaining.stop_idx));
         }
 
-        self.leaf_bounds = leaf_bounds;
-        self.train_index = index;
-
-        // Any final post processing required.
+        // Any final post processing required. This must run BEFORE leaf bounds
+        // are materialised because it may rewrite leaf weights (e.g. average
+        // missing-node treatment); otherwise the fast in-place yhat update would
+        // diverge from `tree.predict`.
         splitter.clean_up_splits(self);
+
+        self.leaf_bounds = leaf_node_bounds
+            .into_iter()
+            .map(|(num, start, stop)| {
+                let w = self.nodes.get(num).map(|n| n.weight_value as f64).unwrap_or(0.0);
+                (w, start, stop)
+            })
+            .collect();
+        self.train_index = index;
     }
 
     pub fn remove_children(&mut self, node_idx: usize) {
-        if let Some(removed_node) = self.nodes.remove(&node_idx)
-            && !removed_node.is_leaf
-        {
-            self.remove_children(removed_node.left_child);
-            self.remove_children(removed_node.right_child);
-            if removed_node.has_missing_branch() {
-                self.remove_children(removed_node.missing_node);
+        if node_idx == 0 {
+            self.nodes.clear();
+            return;
+        }
+        if let Some(slot) = self.nodes.get_mut(node_idx) {
+            if slot.is_tombstone() {
+                return;
+            }
+            let is_leaf = slot.is_leaf;
+            let left = slot.left_child;
+            let right = slot.right_child;
+            let has_missing = slot.has_missing_branch();
+            let missing = slot.missing_node;
+            *slot = Node::tombstone();
+            if !is_leaf {
+                self.remove_children(left);
+                self.remove_children(right);
+                if has_missing {
+                    self.remove_children(missing);
+                }
             }
         }
     }
 
+    /// Compact any tombstoned slots left by [`Self::remove_children`] so that
+    /// `self.nodes` is strictly contiguous (`self.nodes[i].num == i`).
+    pub fn compact_nodes(&mut self) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        if self.nodes[0].is_tombstone() {
+            self.nodes.clear();
+            return;
+        }
+        if self
+            .nodes
+            .iter()
+            .enumerate()
+            .all(|(i, n)| !n.is_tombstone() && n.num == i)
+        {
+            return;
+        }
+        let mut remap = vec![usize::MAX; self.nodes.len()];
+        let mut next_idx = 0usize;
+        for (old_idx, node) in self.nodes.iter().enumerate() {
+            if !node.is_tombstone() {
+                remap[old_idx] = next_idx;
+                next_idx += 1;
+            }
+        }
+        let mut compacted = Vec::with_capacity(next_idx);
+        for mut node in self.nodes.drain(..) {
+            if node.is_tombstone() {
+                continue;
+            }
+            let new_num = remap[node.num];
+            node.num = new_num;
+            node.parent_node = remap
+                .get(node.parent_node)
+                .copied()
+                .filter(|&x| x != usize::MAX)
+                .unwrap_or(0);
+            if !node.is_leaf {
+                node.left_child = remap[node.left_child];
+                node.right_child = remap[node.right_child];
+                node.missing_node = remap[node.missing_node];
+            } else {
+                node.left_child = 0;
+                node.right_child = 0;
+                node.missing_node = 0;
+            }
+            compacted.push(node);
+        }
+        self.nodes = compacted;
+    }
+
     pub fn refresh_metadata(&mut self) {
-        self.n_leaves = self.nodes.values().filter(|n| n.is_leaf).count();
+        self.compact_nodes();
+        self.n_leaves = self.nodes.iter().filter(|n| !n.is_tombstone() && n.is_leaf).count();
         self.depth = self.compute_depth(0);
     }
 
     fn compute_depth(&self, node_idx: usize) -> usize {
-        let Some(node) = self.nodes.get(&node_idx) else {
+        let Some(node) = self.nodes.get(node_idx).filter(|n| !n.is_tombstone()) else {
             return 0;
         };
         if node.is_leaf {
@@ -391,44 +618,46 @@ impl Tree {
         tree_partial_dependence(self, 0, feature, value, 1.0, missing)
     }
 
-    fn distribute_node_leaf_weights(&self, i: usize, weights: &mut HashMap<usize, f64>) -> f64 {
-        let node = &self.nodes[&i];
+    fn distribute_node_leaf_weights(&self, i: usize, weights: &mut [f64]) -> f64 {
+        let node = &self.nodes[i];
         let mut w = node.weight_value as f64;
         if !node.is_leaf {
-            let left_node = &self.nodes[&node.left_child];
-            let right_node = &self.nodes[&node.right_child];
+            let left_node = &self.nodes[node.left_child];
+            let right_node = &self.nodes[node.right_child];
             w = left_node.hessian_sum as f64 * self.distribute_node_leaf_weights(node.left_child, weights);
             w += right_node.hessian_sum as f64 * self.distribute_node_leaf_weights(node.right_child, weights);
             // If this a tree with a missing branch.
             if node.has_missing_branch() {
-                let missing_node = &self.nodes[&node.missing_node];
+                let missing_node = &self.nodes[node.missing_node];
                 w += missing_node.hessian_sum as f64 * self.distribute_node_leaf_weights(node.missing_node, weights);
             }
             w /= node.hessian_sum as f64;
         }
-        weights.insert(i, w);
+        weights[i] = w;
         w
     }
 
-    pub fn distribute_leaf_weights(&self) -> HashMap<usize, f64> {
-        let mut weights = HashMap::new();
-        self.distribute_node_leaf_weights(0, &mut weights);
+    pub fn distribute_leaf_weights(&self) -> Vec<f64> {
+        let mut weights = vec![0.0; self.nodes.len()];
+        if !self.nodes.is_empty() {
+            self.distribute_node_leaf_weights(0, &mut weights);
+        }
         weights
     }
 
     pub fn get_average_leaf_weights(&self, i: usize) -> f64 {
-        let node = &self.nodes[&i];
+        let node = &self.nodes[i];
         let mut w = node.weight_value as f64;
         if node.is_leaf {
             w
         } else {
-            let left_node = &self.nodes[&node.left_child];
-            let right_node = &self.nodes[&node.right_child];
+            let left_node = &self.nodes[node.left_child];
+            let right_node = &self.nodes[node.right_child];
             w = left_node.hessian_sum as f64 * self.get_average_leaf_weights(node.left_child);
             w += right_node.hessian_sum as f64 * self.get_average_leaf_weights(node.right_child);
             // If this a tree with a missing branch.
             if node.has_missing_branch() {
-                let missing_node = &self.nodes[&node.missing_node];
+                let missing_node = &self.nodes[node.missing_node];
                 w += missing_node.hessian_sum as f64 * self.get_average_leaf_weights(node.missing_node);
             }
             w /= node.hessian_sum as f64;
@@ -450,10 +679,10 @@ impl Tree {
                 *c += 1;
             })
             .or_insert((calc_stat(node), 1));
-        self.calc_feature_node_stats(calc_stat, &self.nodes[&node.left_child], stats);
-        self.calc_feature_node_stats(calc_stat, &self.nodes[&node.right_child], stats);
+        self.calc_feature_node_stats(calc_stat, &self.nodes[node.left_child], stats);
+        self.calc_feature_node_stats(calc_stat, &self.nodes[node.right_child], stats);
         if node.has_missing_branch() {
-            self.calc_feature_node_stats(calc_stat, &self.nodes[&node.missing_node], stats);
+            self.calc_feature_node_stats(calc_stat, &self.nodes[node.missing_node], stats);
         }
     }
 
@@ -461,7 +690,9 @@ impl Tree {
     where
         F: Fn(&Node) -> f32,
     {
-        self.calc_feature_node_stats(calc_stat, &self.nodes[&0], stats);
+        if let Some(root) = self.nodes.first().filter(|n| !n.is_tombstone()) {
+            self.calc_feature_node_stats(calc_stat, root, stats);
+        }
     }
 
     pub fn calculate_importance_weight(&self, stats: &mut HashMap<usize, (f32, usize)>) {
@@ -476,29 +707,35 @@ impl Tree {
         self.get_node_stats(&|n: &Node| n.hessian_sum, stats);
     }
 
+    /// Update the loss decrement for coupled objectives.
+    ///
+    /// `y_hat_cur` holds `yhat + current leaf weight` for every row of the tree
+    /// being grown. The rows of the new node are moved to the new weight, the
+    /// loss is re-evaluated over the full batch, and the change in total loss
+    /// decrement over **all** rows is returned.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn update_layer_loss_batch(
-        &self,
+    fn update_coupled_loss(
         objective_function: &Objective,
         node_indices: &[usize],
         y: &[f64],
         yhat: &[f64],
+        y_hat_cur: &mut [f64],
         sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
         loss: &[f32],
         loss_decr: &mut [f32],
         weight_value: f64,
     ) -> f32 {
-        let mut yhat_new = yhat.to_vec();
         for &i in node_indices {
-            yhat_new[i] += weight_value;
+            y_hat_cur[i] = yhat[i] + weight_value;
         }
-        let loss_new = objective_function.loss(y, &yhat_new, sample_weight, None);
+        let loss_new = objective_function.loss(y, y_hat_cur, sample_weight, group);
         let mut delta_sum = 0.0f32;
-        for &i in node_indices {
-            let new_decr = loss[i] - loss_new[i];
-            delta_sum += new_decr - loss_decr[i];
-            loss_decr[i] = new_decr;
+        for ((ld, &l), &ln) in loss_decr.iter_mut().zip(loss.iter()).zip(loss_new.iter()) {
+            let new_decr = l - ln;
+            delta_sum += new_decr - *ld;
+            *ld = new_decr;
         }
         delta_sum
     }
@@ -510,7 +747,9 @@ impl Display for Tree {
         let mut print_buffer: Vec<usize> = vec![0];
         let mut r = String::new();
         while let Some(idx) = print_buffer.pop() {
-            let node = &self.nodes[&idx];
+            let Some(node) = self.nodes.get(idx).filter(|n| !n.is_tombstone()) else {
+                continue;
+            };
             if node.is_leaf {
                 r += format!(
                     "{}{}\n",
@@ -645,12 +884,15 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
 
         println!("{}", tree);
         let preds = tree.predict(&data, false, &f64::NAN);
         println!("{:?}", &preds[0..10]);
-        assert_eq!(37, tree.nodes.len());
+        assert_eq!(67, tree.nodes.len());
         // Test contributions prediction...
         let weights = tree.distribute_leaf_weights();
         let mut contribs = vec![0.; (data.cols + 1) * data.rows];
@@ -744,6 +986,9 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
 
         let mut pred_data_vec = data.get_col(0).to_owned();
@@ -837,6 +1082,9 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
 
         println!("{}", tree);
@@ -941,6 +1189,9 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
         println!("{}", tree);
         println!("tree.nodes.len: {}", tree.nodes.len());
@@ -969,20 +1220,7 @@ mod tests {
 
         let objective_function = Objective::SquaredLoss;
         // 6 rows, 2 cols with missing values so ternary branches are exercised
-        let data_vec = vec![
-            f64::NAN,
-            0.0,
-            1.0,
-            10.0,
-            11.0,
-            12.0,
-            0.0,
-            1.0,
-            f64::NAN,
-            5.0,
-            6.0,
-            7.0,
-        ];
+        let data_vec = vec![f64::NAN, 0.0, 1.0, 10.0, 11.0, 12.0, 0.0, 1.0, f64::NAN, 5.0, 6.0, 7.0];
         let y = vec![0.0, 1.0, 2.0, 10.0, 11.0, 12.0];
         let yhat = vec![5.0; y.len()];
         let (mut grad, mut hess) = objective_function.gradient(&y, &yhat, None, None);
@@ -1039,6 +1277,9 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
 
         assert_eq!(tree.nodes.len(), 4);
@@ -1084,10 +1325,13 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc_deep,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
 
-        let root_feat = deep_tree.nodes[&0].split_feature;
-        for node in deep_tree.nodes.values() {
+        let root_feat = deep_tree.nodes[0].split_feature;
+        for node in &deep_tree.nodes {
             if !node.is_leaf {
                 assert_eq!(node.split_feature, root_feat);
             }

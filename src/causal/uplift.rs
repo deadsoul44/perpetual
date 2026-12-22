@@ -136,32 +136,78 @@ impl UpliftBooster {
     /// * `w`: Treatment indicator (0 or 1)
     /// * `y`: Outcome
     pub fn fit(&mut self, x: &Matrix<f64>, w: &[f64], y: &[f64]) -> Result<(), PerpetualError> {
-        // 1. Fit Outcome Model: Y ~ X
-        // R-Learner typically fits mu(x) on all data (ignoring W, or including W?).
-        // Nie & Wager suggest cross-fitting, but for a simple implementation:
-        // We can just fit Y ~ X. (This is a simplified "nuisance" parameter estimation).
+        let n = x.rows;
+        if n == 0 || w.len() != n || y.len() != n {
+            return Err(PerpetualError::InvalidParameter(
+                "rows".to_string(),
+                "x.rows == w.len() == y.len() > 0".to_string(),
+                format!("x.rows={n}, w.len={}, y.len={}", w.len(), y.len()),
+            ));
+        }
+
+        // Fit full-sample nuisance models so public fields are populated.
         self.outcome_model.fit(x, y, None, None)?;
-        let mu_hat = self.outcome_model.predict(x, true);
-
-        // 2. Fit Propensity Model: W ~ X
         self.propensity_model.fit(x, w, None, None)?;
-        // Helper to get probabilities from LogLoss prediction (which are log-odds)
-        let log_odds = self.propensity_model.predict(x, true);
-        let p_hat: Vec<f64> = log_odds.iter().map(|lo| 1.0 / (1.0 + (-lo).exp())).collect();
 
-        // 3. Prepare R-Learner Objective
-        // We need to pass the treatment and the *predicted* nuisance parameters to the objective.
+        // Compute K-fold out-of-fold nuisance predictions (Nie & Wager, 2021) to prevent
+        // in-sample overfitting bias in the R-Learner pseudo-outcome residuals.
+        let n0 = w.iter().filter(|&&wi| wi == 0.0).count();
+        let n1 = n.saturating_sub(n0);
+        let k_folds = 5.min(n / 2).min(n0.max(1)).min(n1.max(1));
+
+        let (mu_hat, p_hat) = if k_folds >= 2 {
+            let mut mu_oof = vec![0.0; n];
+            let mut p_oof = vec![0.5; n];
+            let splits = if n0 >= k_folds && n1 >= k_folds {
+                crate::causal::stratified_kfold_indices(w, k_folds, self.effect_model.cfg.seed)
+            } else {
+                crate::causal::kfold_indices(n, k_folds, self.effect_model.cfg.seed)
+            };
+
+            let mut out_tpl = self.outcome_model.clone();
+            out_tpl.trees.clear();
+            out_tpl.cfg.reset = Some(true);
+            let mut prop_tpl = self.propensity_model.clone();
+            prop_tpl.trees.clear();
+            prop_tpl.cfg.reset = Some(true);
+
+            for (train_idx, test_idx) in &splits {
+                let train_x = crate::causal::subset_matrix_data(x, train_idx);
+                let train_y: Vec<f64> = train_idx.iter().map(|&i| y[i]).collect();
+                let train_w: Vec<f64> = train_idx.iter().map(|&i| w[i]).collect();
+                let m_train = Matrix::new(&train_x, train_idx.len(), x.cols);
+
+                let test_x = crate::causal::subset_matrix_data(x, test_idx);
+                let m_test = Matrix::new(&test_x, test_idx.len(), x.cols);
+
+                let mut m_out = out_tpl.clone();
+                m_out.fit(&m_train, &train_y, None, None)?;
+                let mu_pred = m_out.predict(&m_test, true);
+
+                let has_both = train_w.contains(&0.0) && train_w.iter().any(|&wi| wi != 0.0);
+                let p_pred = if has_both {
+                    let mut m_prop = prop_tpl.clone();
+                    m_prop.fit(&m_train, &train_w, None, None)?;
+                    m_prop.predict_proba(&m_test, true, false)
+                } else {
+                    let mean_w = train_w.iter().sum::<f64>() / (train_w.len() as f64);
+                    vec![mean_w.clamp(1e-3, 1.0 - 1e-3); test_idx.len()]
+                };
+
+                for (j, &orig) in test_idx.iter().enumerate() {
+                    mu_oof[orig] = mu_pred[j];
+                    p_oof[orig] = p_pred[j];
+                }
+            }
+            (mu_oof, p_oof)
+        } else {
+            let mu = self.outcome_model.predict(x, true);
+            let p = self.propensity_model.predict_proba(x, true, false);
+            (mu, p)
+        };
+
         let r_obj_fn = RLearnerObjective::new(w.to_vec(), mu_hat, p_hat);
-
-        // 4. Update Effect Model's Objective
-        // This is the key "Deep Integration" step.
-        // We swap the objective of the effect_model to our custom one.
         self.effect_model.cfg.objective = Objective::new_custom(r_obj_fn);
-
-        // 5. Fit Effect Model: Tau ~ X
-        // The target 'y' passed to fit is actually used in the loss function context.
-        // Our custom loss function uses the 'y' passed here as the actual 'y' from the dataset.
-        // It internalizes mu_hat and p_hat.
         self.effect_model.fit(x, y, None, None)?;
 
         Ok(())

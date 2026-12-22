@@ -8,6 +8,148 @@ use crate::data::{FloatData, JaggedMatrix};
 use rayon::{ThreadPool, prelude::*};
 use std::cell::UnsafeCell;
 
+/// All `5! = 120` permutations of `[0, 1, 2, 3, 4]`, used by [`row_fold`] to assign each
+/// 5-row block a seeded pseudorandom bijection onto the 5 virtual folds.
+const PERMS_5: [[u8; 5]; 120] = [
+    [0, 1, 2, 3, 4],
+    [0, 1, 2, 4, 3],
+    [0, 1, 3, 2, 4],
+    [0, 1, 3, 4, 2],
+    [0, 1, 4, 2, 3],
+    [0, 1, 4, 3, 2],
+    [0, 2, 1, 3, 4],
+    [0, 2, 1, 4, 3],
+    [0, 2, 3, 1, 4],
+    [0, 2, 3, 4, 1],
+    [0, 2, 4, 1, 3],
+    [0, 2, 4, 3, 1],
+    [0, 3, 1, 2, 4],
+    [0, 3, 1, 4, 2],
+    [0, 3, 2, 1, 4],
+    [0, 3, 2, 4, 1],
+    [0, 3, 4, 1, 2],
+    [0, 3, 4, 2, 1],
+    [0, 4, 1, 2, 3],
+    [0, 4, 1, 3, 2],
+    [0, 4, 2, 1, 3],
+    [0, 4, 2, 3, 1],
+    [0, 4, 3, 1, 2],
+    [0, 4, 3, 2, 1],
+    [1, 0, 2, 3, 4],
+    [1, 0, 2, 4, 3],
+    [1, 0, 3, 2, 4],
+    [1, 0, 3, 4, 2],
+    [1, 0, 4, 2, 3],
+    [1, 0, 4, 3, 2],
+    [1, 2, 0, 3, 4],
+    [1, 2, 0, 4, 3],
+    [1, 2, 3, 0, 4],
+    [1, 2, 3, 4, 0],
+    [1, 2, 4, 0, 3],
+    [1, 2, 4, 3, 0],
+    [1, 3, 0, 2, 4],
+    [1, 3, 0, 4, 2],
+    [1, 3, 2, 0, 4],
+    [1, 3, 2, 4, 0],
+    [1, 3, 4, 0, 2],
+    [1, 3, 4, 2, 0],
+    [1, 4, 0, 2, 3],
+    [1, 4, 0, 3, 2],
+    [1, 4, 2, 0, 3],
+    [1, 4, 2, 3, 0],
+    [1, 4, 3, 0, 2],
+    [1, 4, 3, 2, 0],
+    [2, 0, 1, 3, 4],
+    [2, 0, 1, 4, 3],
+    [2, 0, 3, 1, 4],
+    [2, 0, 3, 4, 1],
+    [2, 0, 4, 1, 3],
+    [2, 0, 4, 3, 1],
+    [2, 1, 0, 3, 4],
+    [2, 1, 0, 4, 3],
+    [2, 1, 3, 0, 4],
+    [2, 1, 3, 4, 0],
+    [2, 1, 4, 0, 3],
+    [2, 1, 4, 3, 0],
+    [2, 3, 0, 1, 4],
+    [2, 3, 0, 4, 1],
+    [2, 3, 1, 0, 4],
+    [2, 3, 1, 4, 0],
+    [2, 3, 4, 0, 1],
+    [2, 3, 4, 1, 0],
+    [2, 4, 0, 1, 3],
+    [2, 4, 0, 3, 1],
+    [2, 4, 1, 0, 3],
+    [2, 4, 1, 3, 0],
+    [2, 4, 3, 0, 1],
+    [2, 4, 3, 1, 0],
+    [3, 0, 1, 2, 4],
+    [3, 0, 1, 4, 2],
+    [3, 0, 2, 1, 4],
+    [3, 0, 2, 4, 1],
+    [3, 0, 4, 1, 2],
+    [3, 0, 4, 2, 1],
+    [3, 1, 0, 2, 4],
+    [3, 1, 0, 4, 2],
+    [3, 1, 2, 0, 4],
+    [3, 1, 2, 4, 0],
+    [3, 1, 4, 0, 2],
+    [3, 1, 4, 2, 0],
+    [3, 2, 0, 1, 4],
+    [3, 2, 0, 4, 1],
+    [3, 2, 1, 0, 4],
+    [3, 2, 1, 4, 0],
+    [3, 2, 4, 0, 1],
+    [3, 2, 4, 1, 0],
+    [3, 4, 0, 1, 2],
+    [3, 4, 0, 2, 1],
+    [3, 4, 1, 0, 2],
+    [3, 4, 1, 2, 0],
+    [3, 4, 2, 0, 1],
+    [3, 4, 2, 1, 0],
+    [4, 0, 1, 2, 3],
+    [4, 0, 1, 3, 2],
+    [4, 0, 2, 1, 3],
+    [4, 0, 2, 3, 1],
+    [4, 0, 3, 1, 2],
+    [4, 0, 3, 2, 1],
+    [4, 1, 0, 2, 3],
+    [4, 1, 0, 3, 2],
+    [4, 1, 2, 0, 3],
+    [4, 1, 2, 3, 0],
+    [4, 1, 3, 0, 2],
+    [4, 1, 3, 2, 0],
+    [4, 2, 0, 1, 3],
+    [4, 2, 0, 3, 1],
+    [4, 2, 1, 0, 3],
+    [4, 2, 1, 3, 0],
+    [4, 2, 3, 0, 1],
+    [4, 2, 3, 1, 0],
+    [4, 3, 0, 1, 2],
+    [4, 3, 0, 2, 1],
+    [4, 3, 1, 0, 2],
+    [4, 3, 1, 2, 0],
+    [4, 3, 2, 0, 1],
+    [4, 3, 2, 1, 0],
+];
+
+/// Fast deterministic block-stratified mapping of `(row_index, seed)` to one of 5 virtual folds `0..5`.
+///
+/// Each block of 5 consecutive rows is mapped via a seeded pseudorandom permutation of `[0, 1, 2, 3, 4]`,
+/// guaranteeing exact 20% fold balance (`|n_a - n_b| <= 1`) while eliminating period-5 aliasing
+/// (e.g. Mon–Fri business days) and honoring `cfg.seed`.
+#[inline(always)]
+pub fn row_fold(row: usize, seed: u64) -> usize {
+    let block = (row / 5) as u64;
+    let rem = row % 5;
+    let mut z = block
+        .wrapping_add(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0xD1B5_4A32_D192_ED03);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let perm_idx = (((z ^ (z >> 27)) & 0xFFFF_FFFF).wrapping_mul(120) >> 32) as usize;
+    unsafe { *PERMS_5.get_unchecked(perm_idx).get_unchecked(rem) as usize }
+}
+
 /// Owned Feature Histogram.
 #[derive(Debug)]
 pub struct FeatureHistogramOwned {
@@ -17,39 +159,17 @@ pub struct FeatureHistogramOwned {
 
 impl FeatureHistogramOwned {
     /// Create an empty histogram from cut points.
-    pub fn empty_from_cuts(cuts: &[f64], is_const_hess: bool) -> Self {
-        let mut histogram: Vec<Bin> = Vec::with_capacity(cuts.len());
-        if is_const_hess {
-            histogram.push(Bin::empty_const_hess(0, f64::NAN));
-            histogram.extend(
-                cuts[..(cuts.len() - 1)]
-                    .iter()
-                    .enumerate()
-                    .map(|(it, c)| Bin::empty_const_hess(it as u16 + 1, *c)),
-            );
-        } else {
-            histogram.push(Bin::empty(0, f64::NAN));
-            histogram.extend(
-                cuts[..(cuts.len() - 1)]
-                    .iter()
-                    .enumerate()
-                    .map(|(it, c)| Bin::empty(it as u16 + 1, *c)),
-            );
+    pub fn empty_from_cuts(cuts: &[f64], _is_const_hess: bool) -> Self {
+        FeatureHistogramOwned {
+            data: vec![Bin::empty(); cuts.len()],
         }
-        FeatureHistogramOwned { data: histogram }
     }
 
     /// Create an empty histogram with a maximum number of bins.
-    pub fn empty(max_bin: u16, is_const_hess: bool) -> Self {
-        let mut histogram: Vec<Bin> = Vec::with_capacity(max_bin.into());
-        if is_const_hess {
-            histogram.push(Bin::empty_const_hess(0, f64::NAN));
-            histogram.extend((0..(max_bin + 1)).map(|i| Bin::empty_const_hess(i + 1, f64::NAN)));
-        } else {
-            histogram.push(Bin::empty(0, f64::NAN));
-            histogram.extend((0..(max_bin + 1)).map(|i| Bin::empty(i + 1, f64::NAN)));
+    pub fn empty(max_bin: u16, _is_const_hess: bool) -> Self {
+        FeatureHistogramOwned {
+            data: vec![Bin::empty(); max_bin as usize + 2],
         }
-        FeatureHistogramOwned { data: histogram }
     }
 }
 
@@ -63,6 +183,9 @@ pub struct FeatureHistogram<'a> {
 unsafe impl<'a> Send for FeatureHistogram<'a> {}
 unsafe impl<'a> Sync for FeatureHistogram<'a> {}
 
+const MAX_FLAT_BINS: usize = 300;
+const MAX_FLAT: usize = MAX_FLAT_BINS * 5;
+
 impl<'a> FeatureHistogram<'a> {
     /// Create a new FeatureHistogram from a mutable slice of bins.
     pub fn new(hist: &'a mut [Bin]) -> Self {
@@ -70,48 +193,52 @@ impl<'a> FeatureHistogram<'a> {
         Self { data: unsafe { &*ptr } }
     }
 
+    /// Return a sub-view restricted to `n_bins` active bins for the current feature.
+    #[inline(always)]
+    pub fn sub_view(&self, n_bins: usize) -> Self {
+        let len = n_bins.min(self.data.len());
+        Self {
+            data: &self.data[..len],
+        }
+    }
+
     /// Updates the histogram data based on the provided gradients and Hessian values.
     ///
-    /// # Arguments
-    /// * `feature`: A slice of bin indices for each data element.
-    /// * `sorted_grad`: The full gradient array (absolute indexing via `index`).
-    /// * `sorted_hess`: An optional full Hessian array (absolute indexing via `index`).
-    /// * `index`: A slice of original indices for the data elements in this node.
+    /// # Safety
+    /// Caller must ensure `feature` bin values are `< self.data.len()` and `index` entries
+    /// are in bounds for `feature`, `sorted_grad`, and `sorted_hess`.
+    #[inline]
+    pub unsafe fn update(&self, feature: &[u16], sorted_grad: &[f32], sorted_hess: Option<&[f32]>, index: &[usize]) {
+        unsafe { self.update_seeded(feature, sorted_grad, sorted_hess, index, 0) }
+    }
+
+    /// Seeded variant of [`FeatureHistogram::update`].
     ///
     /// # Safety
-    /// This function is unsafe because it uses `get_unchecked` and `as_mut().unwrap_unchecked()`,
-    /// which bypass Rust's standard safety checks. The caller must ensure the following:
-    ///
-    /// 1. The `feature` slice must be a valid bin index for every element.
-    /// 2. All indices in the `index` slice must be within the bounds of the `feature` slice.
-    /// 3. The `sorted_grad` slice must cover all indices referenced by `index`.
-    /// 4. If `sorted_hess` is `Some`, it must also cover all indices referenced by `index`.
-    /// 5. The internal `self.data` structure must not be modified externally while this function is running.
-    /// 6. Each element in `self.data` must contain a valid `Some` value that can be mutated.
-    pub unsafe fn update(&self, feature: &[u16], sorted_grad: &[f32], sorted_hess: Option<&[f32]>, index: &[usize]) {
+    /// Same safety requirements as [`FeatureHistogram::update`].
+    pub unsafe fn update_seeded(
+        &self,
+        feature: &[u16],
+        sorted_grad: &[f32],
+        sorted_hess: Option<&[f32]>,
+        index: &[usize],
+        seed: u64,
+    ) {
         unsafe {
             let n_bins = self.data.len();
             let n = index.len();
 
-            // For very small nodes or large bin counts (e.g. high-cardinality
-            // categorical features), accumulate directly into Bin structs.
-            // The flat-buffer fast path below is stack-allocated for up to 300 bins;
-            // features with more bins must use this direct path to avoid overflow.
-            const MAX_FLAT_BINS: usize = 300;
             if n < 64 || n_bins > MAX_FLAT_BINS {
                 match sorted_hess {
                     Some(sorted_hess) => {
                         self.data.iter().for_each(|b| {
-                            let bin = b.get().as_mut().unwrap_unchecked();
-                            bin.g_folded = [f32::ZERO; 5];
-                            bin.h_folded = [f32::ZERO; 5];
-                            bin.counts = [0; 5];
+                            b.get().as_mut().unwrap_unchecked().reset();
                         });
                         for k in 0..n {
                             let i = *index.get_unchecked(k);
                             let b = self.data.get_unchecked(*feature.get_unchecked(i) as usize).get();
                             let bin = b.as_mut().unwrap_unchecked();
-                            let fold = i % 5;
+                            let fold = row_fold(i, seed);
                             *bin.g_folded.get_unchecked_mut(fold) += *sorted_grad.get_unchecked(i);
                             *bin.h_folded.get_unchecked_mut(fold) += *sorted_hess.get_unchecked(i);
                             *bin.counts.get_unchecked_mut(fold) += 1;
@@ -119,16 +246,13 @@ impl<'a> FeatureHistogram<'a> {
                     }
                     None => {
                         self.data.iter().for_each(|b| {
-                            let bin = b.get().as_mut().unwrap_unchecked();
-                            bin.g_folded = [f32::ZERO; 5];
-                            bin.counts = [0; 5];
-                            bin.h_folded = [f32::ZERO; 5];
+                            b.get().as_mut().unwrap_unchecked().reset();
                         });
                         for k in 0..n {
                             let i = *index.get_unchecked(k);
                             let b = self.data.get_unchecked(*feature.get_unchecked(i) as usize).get();
                             let bin = b.as_mut().unwrap_unchecked();
-                            let fold = i % 5;
+                            let fold = row_fold(i, seed);
                             *bin.g_folded.get_unchecked_mut(fold) += *sorted_grad.get_unchecked(i);
                             *bin.counts.get_unchecked_mut(fold) += 1;
                         }
@@ -137,23 +261,10 @@ impl<'a> FeatureHistogram<'a> {
                 return;
             }
 
-            // ── Flat-buffer histogram accumulation ──
-            //
-            // Instead of accumulating directly into 72-byte Bin structs (which causes
-            // cache-line thrashing on random scatter writes), we accumulate into compact
-            // flat arrays laid out as [bin0_fold0..bin0_fold4, bin1_fold0..].
-            //
-            // For 256 bins: grad = 256×5×4 = 5 KB, counts = 256×5×4 = 5 KB → 10 KB total,
-            // fitting entirely in L1 cache. This eliminates the dominant cache-miss cost
-            // of the histogram building phase.
-            //
-            // Stack-allocated with a compile-time max to avoid heap allocations.
-            const MAX_FLAT: usize = 300 * 5; // supports up to 300 bins
+            // ── Flat-buffer L1-resident histogram accumulation ──
             debug_assert!(n_bins * 5 <= MAX_FLAT, "n_bins {} exceeds flat buffer capacity", n_bins);
             let flat_len = n_bins * 5;
 
-            // Use MaybeUninit to avoid zeroing the full MAX_FLAT array.
-            // Only zero the flat_len portion we actually use via write_bytes.
             let mut flat_grad_storage: std::mem::MaybeUninit<[f32; MAX_FLAT]> = std::mem::MaybeUninit::uninit();
             let mut flat_counts_storage: std::mem::MaybeUninit<[u32; MAX_FLAT]> = std::mem::MaybeUninit::uninit();
             let gp = flat_grad_storage.as_mut_ptr() as *mut f32;
@@ -170,7 +281,6 @@ impl<'a> FeatureHistogram<'a> {
                     core::ptr::write_bytes(hp, 0, flat_len);
                     let flat_hess = core::slice::from_raw_parts_mut(hp, flat_len);
 
-                    // Prefetch source data to hide memory latency on reads
                     #[cfg(target_arch = "x86_64")]
                     {
                         use core::arch::x86_64::{_MM_HINT_T0, _MM_HINT_T1, _mm_prefetch};
@@ -192,7 +302,7 @@ impl<'a> FeatureHistogram<'a> {
                             }
                             let i = *index.get_unchecked(k);
                             let bin_idx = *feature.get_unchecked(i) as usize;
-                            let slot = bin_idx * 5 + (i % 5);
+                            let slot = bin_idx * 5 + row_fold(i, seed);
                             *flat_grad.get_unchecked_mut(slot) += *sorted_grad.get_unchecked(i);
                             *flat_hess.get_unchecked_mut(slot) += *sorted_hess.get_unchecked(i);
                             *flat_counts.get_unchecked_mut(slot) += 1;
@@ -203,14 +313,13 @@ impl<'a> FeatureHistogram<'a> {
                         for k in 0..index.len() {
                             let i = *index.get_unchecked(k);
                             let bin_idx = *feature.get_unchecked(i) as usize;
-                            let slot = bin_idx * 5 + (i % 5);
+                            let slot = bin_idx * 5 + row_fold(i, seed);
                             *flat_grad.get_unchecked_mut(slot) += *sorted_grad.get_unchecked(i);
                             *flat_hess.get_unchecked_mut(slot) += *sorted_hess.get_unchecked(i);
                             *flat_counts.get_unchecked_mut(slot) += 1;
                         }
                     }
 
-                    // Scatter from flat buffers → Bin structs (sequential, cache-friendly)
                     for b_idx in 0..n_bins {
                         let bin = self.data.get_unchecked(b_idx).get().as_mut().unwrap_unchecked();
                         let base = b_idx * 5;
@@ -220,7 +329,6 @@ impl<'a> FeatureHistogram<'a> {
                     }
                 }
                 None => {
-                    // const_hess path — no hessian
                     #[cfg(target_arch = "x86_64")]
                     {
                         use core::arch::x86_64::{_MM_HINT_T0, _MM_HINT_T1, _mm_prefetch};
@@ -240,7 +348,7 @@ impl<'a> FeatureHistogram<'a> {
                             }
                             let i = *index.get_unchecked(k);
                             let bin_idx = *feature.get_unchecked(i) as usize;
-                            let slot = bin_idx * 5 + (i % 5);
+                            let slot = bin_idx * 5 + row_fold(i, seed);
                             *flat_grad.get_unchecked_mut(slot) += *sorted_grad.get_unchecked(i);
                             *flat_counts.get_unchecked_mut(slot) += 1;
                         }
@@ -250,13 +358,12 @@ impl<'a> FeatureHistogram<'a> {
                         for k in 0..index.len() {
                             let i = *index.get_unchecked(k);
                             let bin_idx = *feature.get_unchecked(i) as usize;
-                            let slot = bin_idx * 5 + (i % 5);
+                            let slot = bin_idx * 5 + row_fold(i, seed);
                             *flat_grad.get_unchecked_mut(slot) += *sorted_grad.get_unchecked(i);
                             *flat_counts.get_unchecked_mut(slot) += 1;
                         }
                     }
 
-                    // Scatter from flat buffers → Bin structs
                     for b_idx in 0..n_bins {
                         let bin = self.data.get_unchecked(b_idx).get().as_mut().unwrap_unchecked();
                         let base = b_idx * 5;
@@ -269,28 +376,12 @@ impl<'a> FeatureHistogram<'a> {
         }
     }
 
-    /// Updates the cut-off values for the histogram bins.
-    ///
-    /// This function is unsafe because...
+    /// Compatibility no-op: cut values are now looked up directly from `JaggedMatrix<f64>`.
     ///
     /// # Safety
-    /// The `cuts` slice must be sorted in ascending order.
-    /// The length of `cuts` must be exactly one less than the number of bins.
-    /// Calling this function with an unsorted slice or an incorrect length
-    /// could lead to incorrect binning logic and potential data corruption.
-    pub unsafe fn update_cuts(&self, cuts: &[f64]) {
-        unsafe {
-            let cuts_mod = &cuts[..(cuts.len() - 1)];
-            self.data.iter().enumerate().for_each(|(i, b)| {
-                let bin = b.get().as_mut().unwrap();
-                if i == 0 {
-                    bin.cut_value = f64::NAN;
-                } else {
-                    bin.cut_value = *cuts_mod.get(i - 1).unwrap_or(&f64::NAN);
-                }
-            });
-        }
-    }
+    ///
+    /// This function is a no-op retained for API compatibility and performs no unsafe operations.
+    pub unsafe fn update_cuts(&self, _cuts: &[f64]) {}
 }
 
 /// Owned Node Histogram.
@@ -350,50 +441,21 @@ pub struct HistogramArena {
 }
 
 impl HistogramArena {
+    /// Number of nodes allocated in this arena.
+    #[inline]
+    pub fn n_nodes(&self) -> usize {
+        self.n_nodes
+    }
+
     /// Create arena from cuts (variable bins per feature).
-    /// Uses alloc_zeroed for demand-paged zero memory, then parallel init of
-    /// only num/cut_value fields to parallelize page faults across cores.
+    ///
+    /// Uses `alloc_zeroed` for OS demand-paged zero memory without touching physical pages
+    /// upfront, so unused pre-allocated nodes incur zero memory traffic and zero physical RAM.
     pub fn from_cuts(cuts: &JaggedMatrix<f64>, col_index: &[usize], _is_const_hess: bool, n_nodes: usize) -> Self {
-        let col_cuts: Vec<&[f64]> = col_index.iter().map(|&col| cuts.get_col(col)).collect();
-        let col_bin_counts: Vec<usize> = col_cuts.iter().map(|c| c.len()).collect();
+        let col_bin_counts: Vec<usize> = col_index.iter().map(|&col| cuts.get_col(col).len()).collect();
         let bins_per_node: usize = col_bin_counts.iter().sum();
         let total_bins = bins_per_node * n_nodes;
-
-        // Allocate zeroed memory (OS provides demand-paged zero pages for large allocs).
-        // g_folded, h_folded, counts are all correctly zero. Only num/cut_value need setting.
-        let mut bins: Vec<Bin> = Self::alloc_zeroed_bins(total_bins);
-
-        // Build template arrays for num and cut_value (per-node layout).
-        let mut template_num: Vec<u16> = Vec::with_capacity(bins_per_node);
-        let mut template_cv: Vec<f64> = Vec::with_capacity(bins_per_node);
-        for col_cuts_slice in &col_cuts {
-            let cuts_mod = &col_cuts_slice[..(col_cuts_slice.len() - 1)];
-            template_num.push(0);
-            template_cv.push(f64::NAN);
-            for (it, c) in cuts_mod.iter().enumerate() {
-                template_num.push(it as u16 + 1);
-                template_cv.push(*c);
-            }
-        }
-
-        // Parallel init of num/cut_value across all nodes when running on a multi-thread pool.
-        // This triggers page faults in parallel across rayon threads,
-        // parallelizing the OS overhead of backing virtual memory with physical pages.
-        if rayon::current_thread_index().is_some() && rayon::current_num_threads() <= 1 {
-            bins.chunks_mut(bins_per_node).for_each(|node_bins| {
-                for (bin, (&num, &cv)) in node_bins.iter_mut().zip(template_num.iter().zip(template_cv.iter())) {
-                    bin.num = num;
-                    bin.cut_value = cv;
-                }
-            });
-        } else {
-            bins.par_chunks_mut(bins_per_node).for_each(|node_bins| {
-                for (bin, (&num, &cv)) in node_bins.iter_mut().zip(template_num.iter().zip(template_cv.iter())) {
-                    bin.num = num;
-                    bin.cut_value = cv;
-                }
-            });
-        }
+        let bins: Vec<Bin> = Self::alloc_zeroed_bins(total_bins);
 
         HistogramArena {
             bins,
@@ -402,44 +464,15 @@ impl HistogramArena {
         }
     }
 
-    /// Create arena with fixed max_bin for all features.
+    /// Create arena with fixed max_bin capacity for column-subsampled training.
+    ///
+    /// Uses `alloc_zeroed` without eagerly faulting unused pages.
     pub fn from_fixed(max_bin: u16, col_amount: usize, _is_const_hess: bool, n_nodes: usize) -> Self {
         let bins_per_feature = max_bin as usize + 2;
         let col_bin_counts: Vec<usize> = vec![bins_per_feature; col_amount];
         let bins_per_node = bins_per_feature * col_amount;
         let total_bins = bins_per_node * n_nodes;
-
-        // Allocate zeroed memory
-        let mut bins: Vec<Bin> = Self::alloc_zeroed_bins(total_bins);
-
-        // Build template for fixed bins (all features have same layout)
-        let mut template_num: Vec<u16> = Vec::with_capacity(bins_per_node);
-        let mut template_cv: Vec<f64> = Vec::with_capacity(bins_per_node);
-        for _col in 0..col_amount {
-            template_num.push(0);
-            template_cv.push(f64::NAN);
-            for i in 0..(max_bin + 1) {
-                template_num.push(i + 1);
-                template_cv.push(f64::NAN);
-            }
-        }
-
-        // Parallel init of num/cut_value when running on a multi-thread pool.
-        if rayon::current_thread_index().is_some() && rayon::current_num_threads() <= 1 {
-            bins.chunks_mut(bins_per_node).for_each(|node_bins| {
-                for (bin, (&num, &cv)) in node_bins.iter_mut().zip(template_num.iter().zip(template_cv.iter())) {
-                    bin.num = num;
-                    bin.cut_value = cv;
-                }
-            });
-        } else {
-            bins.par_chunks_mut(bins_per_node).for_each(|node_bins| {
-                for (bin, (&num, &cv)) in node_bins.iter_mut().zip(template_num.iter().zip(template_cv.iter())) {
-                    bin.num = num;
-                    bin.cut_value = cv;
-                }
-            });
-        }
+        let bins: Vec<Bin> = Self::alloc_zeroed_bins(total_bins);
 
         HistogramArena {
             bins,
@@ -668,23 +701,105 @@ fn subtract_feature_two_children(
         });
 }
 
-/// Update the cut values in the histogram.
+/// Compatibility no-op: cuts live in `JaggedMatrix<f64>` and are no longer duplicated per bin.
 #[allow(clippy::too_many_arguments)]
-pub fn update_cuts(hist: &NodeHistogram, col_index: &[usize], cuts: &JaggedMatrix<f64>, parallel: bool) {
-    if parallel {
-        hist.data
-            .par_iter()
-            .zip(col_index.par_iter())
-            .for_each(|(h, i)| unsafe { h.update_cuts(cuts.get_col(*i)) })
-    } else {
-        hist.data
-            .iter()
-            .zip(col_index.iter())
-            .for_each(|(h, i)| unsafe { h.update_cuts(cuts.get_col(*i)) })
+pub fn update_cuts(_hist: &NodeHistogram, _col_index: &[usize], _cuts: &JaggedMatrix<f64>, _parallel: bool) {}
+
+/// Helper: build a single feature's histogram using 2D row-chunk parallelism on `pool`.
+#[allow(clippy::too_many_arguments)]
+fn update_feature_2d_chunks(
+    h: FeatureHistogram<'_>,
+    feature: &[u16],
+    sorted_grad: &[f32],
+    sorted_hess: Option<&[f32]>,
+    node_index: &[usize],
+    n_chunks: usize,
+    seed: u64,
+) {
+    let n_bins = h.data.len();
+    let flat_len = n_bins * 5;
+    let chunk_size = node_index.len().div_ceil(n_chunks);
+    match sorted_hess {
+        Some(sh) => {
+            let partials: Vec<(Vec<f32>, Vec<f32>, Vec<u32>)> = node_index
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut fg = vec![0.0f32; flat_len];
+                    let mut fh = vec![0.0f32; flat_len];
+                    let mut fc = vec![0u32; flat_len];
+                    unsafe {
+                        for &i in chunk {
+                            let bin_idx = *feature.get_unchecked(i) as usize;
+                            let slot = bin_idx * 5 + row_fold(i, seed);
+                            *fg.get_unchecked_mut(slot) += *sorted_grad.get_unchecked(i);
+                            *fh.get_unchecked_mut(slot) += *sh.get_unchecked(i);
+                            *fc.get_unchecked_mut(slot) += 1;
+                        }
+                    }
+                    (fg, fh, fc)
+                })
+                .collect();
+
+            unsafe {
+                for b_idx in 0..n_bins {
+                    let bin = h.data.get_unchecked(b_idx).get().as_mut().unwrap_unchecked();
+                    let base = b_idx * 5;
+                    let mut g_acc = [0.0f32; 5];
+                    let mut h_acc = [0.0f32; 5];
+                    let mut c_acc = [0u32; 5];
+                    for (fg, fh, fc) in &partials {
+                        for j in 0..5 {
+                            g_acc[j] += *fg.get_unchecked(base + j);
+                            h_acc[j] += *fh.get_unchecked(base + j);
+                            c_acc[j] += *fc.get_unchecked(base + j);
+                        }
+                    }
+                    bin.g_folded = g_acc;
+                    bin.h_folded = h_acc;
+                    bin.counts = c_acc;
+                }
+            }
+        }
+        None => {
+            let partials: Vec<(Vec<f32>, Vec<u32>)> = node_index
+                .par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut fg = vec![0.0f32; flat_len];
+                    let mut fc = vec![0u32; flat_len];
+                    unsafe {
+                        for &i in chunk {
+                            let bin_idx = *feature.get_unchecked(i) as usize;
+                            let slot = bin_idx * 5 + row_fold(i, seed);
+                            *fg.get_unchecked_mut(slot) += *sorted_grad.get_unchecked(i);
+                            *fc.get_unchecked_mut(slot) += 1;
+                        }
+                    }
+                    (fg, fc)
+                })
+                .collect();
+
+            unsafe {
+                for b_idx in 0..n_bins {
+                    let bin = h.data.get_unchecked(b_idx).get().as_mut().unwrap_unchecked();
+                    let base = b_idx * 5;
+                    let mut g_acc = [0.0f32; 5];
+                    let mut c_acc = [0u32; 5];
+                    for (fg, fc) in &partials {
+                        for j in 0..5 {
+                            g_acc[j] += *fg.get_unchecked(base + j);
+                            c_acc[j] += *fc.get_unchecked(base + j);
+                        }
+                    }
+                    bin.g_folded = g_acc;
+                    bin.h_folded = [f32::ZERO; 5];
+                    bin.counts = c_acc;
+                }
+            }
+        }
     }
 }
 
-/// Update the histogram with new data.
+/// Update the histogram with new data (default cuts = full slice, seed = 0).
 #[allow(clippy::too_many_arguments)]
 pub fn update_histogram(
     hist: &NodeHistogram,
@@ -698,47 +813,61 @@ pub fn update_histogram(
     pool: &ThreadPool,
     _sort: bool,
 ) {
-    // With absolute indexing, we always pass the full grad/hess arrays.
-    // The FeatureHistogram::update reads grad[index[k]] directly.
-    let sorted_grad = grad;
-    let sorted_hess = hess;
+    update_histogram_seeded(hist, start, stop, data, grad, hess, index, col_index, None, pool, 0);
+}
+
+/// Update the histogram using exact per-feature bin counts from `cuts` and `seed`.
+#[allow(clippy::too_many_arguments)]
+pub fn update_histogram_seeded(
+    hist: &NodeHistogram,
+    start: usize,
+    stop: usize,
+    data: &Matrix<u16>,
+    grad: &[f32],
+    hess: Option<&[f32]>,
+    index: &[usize],
+    col_index: &[usize],
+    cuts: Option<&JaggedMatrix<f64>>,
+    pool: &ThreadPool,
+    seed: u64,
+) {
     let node_index = &index[start..stop];
     let n_samples = node_index.len();
+    let num_threads = pool.current_num_threads();
 
-    // For small nodes, the Rayon scope overhead (~1-5μs per scope) exceeds
-    // the parallelism benefit. Skip parallelism when there are fewer than
-    // 512 samples to process per feature.
-    if pool.current_num_threads() > 1 && n_samples >= 512 {
-        pool.scope(|s| {
-            for (&col, h) in col_index.iter().zip(hist.data.iter()) {
-                let feature = data.get_col(col); // Use the value 'col' directly
-                s.spawn(move |_| unsafe {
-                    h.update(feature, sorted_grad, sorted_hess, node_index);
+    if num_threads > 1 && n_samples >= 512 {
+        let use_2d = n_samples >= 16_384 && !col_index.is_empty() && num_threads >= 2 * col_index.len();
+        pool.install(|| {
+            if use_2d {
+                let n_chunks = (num_threads / col_index.len()).clamp(2, 16).min(n_samples / 4096);
+                col_index.par_iter().zip(hist.data.par_iter()).for_each(|(&col, h)| {
+                    let hv = cuts.map_or(*h, |c| h.sub_view(c.get_col(col).len()));
+                    if hv.data.len() <= MAX_FLAT_BINS && n_chunks >= 2 {
+                        update_feature_2d_chunks(hv, data.get_col(col), grad, hess, node_index, n_chunks, seed);
+                    } else {
+                        unsafe { hv.update_seeded(data.get_col(col), grad, hess, node_index, seed) };
+                    }
                 });
+            } else {
+                col_index
+                    .par_iter()
+                    .zip(hist.data.par_iter())
+                    .for_each(|(&col, h)| unsafe {
+                        let hv = cuts.map_or(*h, |c| h.sub_view(c.get_col(col).len()));
+                        hv.update_seeded(data.get_col(col), grad, hess, node_index, seed);
+                    });
             }
         });
     } else {
         col_index.iter().zip(hist.data.iter()).for_each(|(&col, h)| unsafe {
-            h.update(data.get_col(col), sorted_grad, sorted_hess, node_index);
+            let hv = cuts.map_or(*h, |c| h.sub_view(c.get_col(col).len()));
+            hv.update_seeded(data.get_col(col), grad, hess, node_index, seed);
         });
     }
 }
 
 /// Build histogram for the smaller child AND derive the larger child's
-/// histogram via subtraction from the parent, all in a single Rayon scope.
-///
-/// This fuses `update_histogram` + `NodeHistogram::from_parent_child` into one
-/// parallel step, eliminating a separate sequential subtraction pass and
-/// improving cache locality (each feature's histogram data is still hot in L1
-/// when the subtraction runs).
-///
-/// # Safety
-/// Same requirements as `update_histogram` plus:
-/// - The parent histogram must already be populated.
-///
-/// # Panics
-/// Panics if `parent_num`, `child_num` or `update_num` is out of bounds for
-/// `hist_tree`, or if `update_num` is equal to `parent_num` or `child_num`.
+/// histogram via subtraction from the parent.
 #[allow(clippy::too_many_arguments)]
 pub fn update_histogram_and_subtract(
     hist_tree: &[NodeHistogram],
@@ -754,56 +883,88 @@ pub fn update_histogram_and_subtract(
     col_index: &[usize],
     pool: &ThreadPool,
 ) {
-    let sorted_grad = grad;
-    let sorted_hess = hess;
+    update_histogram_and_subtract_seeded(
+        hist_tree, parent_num, child_num, update_num, start, stop, data, grad, hess, index, col_index, None, pool, 0,
+    );
+}
 
+/// Seeded and `cuts`-sliced variant of [`update_histogram_and_subtract`].
+#[allow(clippy::too_many_arguments)]
+pub fn update_histogram_and_subtract_seeded(
+    hist_tree: &[NodeHistogram],
+    parent_num: usize,
+    child_num: usize,
+    update_num: usize,
+    start: usize,
+    stop: usize,
+    data: &Matrix<u16>,
+    grad: &[f32],
+    hess: Option<&[f32]>,
+    index: &[usize],
+    col_index: &[usize],
+    cuts: Option<&JaggedMatrix<f64>>,
+    pool: &ThreadPool,
+    seed: u64,
+) {
     check_node_indices(hist_tree.len(), &[parent_num, child_num], update_num);
     let child_hist = &hist_tree[child_num];
     let parent_hist = &hist_tree[parent_num];
     let update_hist = &hist_tree[update_num];
     let node_index = &index[start..stop];
     let n_samples = node_index.len();
+    let num_threads = pool.current_num_threads();
 
-    if pool.current_num_threads() > 1 && n_samples >= 512 {
-        pool.scope(|s| {
-            for (((&col, ch), ph), uh) in col_index
-                .iter()
-                .zip(child_hist.data.iter())
-                .zip(parent_hist.data.iter())
-                .zip(update_hist.data.iter())
-            {
-                let feature = data.get_col(col);
-                s.spawn(move |_| {
-                    // Step 1: Build child histogram
-                    unsafe { ch.update(feature, sorted_grad, sorted_hess, node_index) };
-                    // Step 2: Derive sibling histogram via subtraction
-                    // (cache-local: child histogram data is still hot in L1)
-                    subtract_feature_child(ph, ch, uh);
+    if num_threads > 1 && n_samples >= 512 {
+        let use_2d = n_samples >= 16_384 && !col_index.is_empty() && num_threads >= 2 * col_index.len();
+        pool.install(|| {
+            let n_chunks = if use_2d {
+                (num_threads / col_index.len()).clamp(2, 16).min(n_samples / 4096)
+            } else {
+                1
+            };
+            col_index
+                .par_iter()
+                .zip(child_hist.data.par_iter())
+                .zip(parent_hist.data.par_iter())
+                .zip(update_hist.data.par_iter())
+                .for_each(|(((&col, ch), ph), uh)| {
+                    let (chv, phv, uhv) = match cuts {
+                        Some(c) => {
+                            let nb = c.get_col(col).len();
+                            (ch.sub_view(nb), ph.sub_view(nb), uh.sub_view(nb))
+                        }
+                        None => (*ch, *ph, *uh),
+                    };
+                    if use_2d && chv.data.len() <= MAX_FLAT_BINS && n_chunks >= 2 {
+                        update_feature_2d_chunks(chv, data.get_col(col), grad, hess, node_index, n_chunks, seed);
+                    } else {
+                        unsafe { chv.update_seeded(data.get_col(col), grad, hess, node_index, seed) };
+                    }
+                    subtract_feature_child(&phv, &chv, &uhv);
                 });
-            }
         });
     } else {
-        // Sequential fallback: build child histogram then subtract
         col_index
             .iter()
             .zip(child_hist.data.iter())
-            .for_each(|(&col, ch)| unsafe {
-                ch.update(data.get_col(col), sorted_grad, sorted_hess, node_index);
+            .zip(parent_hist.data.iter())
+            .zip(update_hist.data.iter())
+            .for_each(|(((&col, ch), ph), uh)| {
+                let (chv, phv, uhv) = match cuts {
+                    Some(c) => {
+                        let nb = c.get_col(col).len();
+                        (ch.sub_view(nb), ph.sub_view(nb), uh.sub_view(nb))
+                    }
+                    None => (*ch, *ph, *uh),
+                };
+                unsafe { chv.update_seeded(data.get_col(col), grad, hess, node_index, seed) };
+                subtract_feature_child(&phv, &chv, &uhv);
             });
-        NodeHistogram::from_parent_child(hist_tree, parent_num, child_num, update_num);
     }
 }
 
 /// Build histograms for two smaller children AND derive the largest child's
-/// histogram via subtraction from the parent, all in a single Rayon scope.
-///
-/// Used when a node splits into 3 children (left, right, missing-branch).
-/// The two smaller children get their histograms built from data, and the
-/// largest child's histogram is derived as parent - first - second.
-///
-/// # Panics
-/// Panics if `parent_num`, `first_num`, `second_num` or `update_num` is out of
-/// bounds for `hist_tree`, or if `update_num` is equal to any of the others.
+/// histogram via subtraction from the parent.
 #[allow(clippy::too_many_arguments)]
 pub fn update_two_histograms_and_subtract(
     hist_tree: &[NodeHistogram],
@@ -822,9 +983,48 @@ pub fn update_two_histograms_and_subtract(
     col_index: &[usize],
     pool: &ThreadPool,
 ) {
-    let sorted_grad = grad;
-    let sorted_hess = hess;
+    update_two_histograms_and_subtract_seeded(
+        hist_tree,
+        parent_num,
+        first_num,
+        first_start,
+        first_stop,
+        second_num,
+        second_start,
+        second_stop,
+        update_num,
+        data,
+        grad,
+        hess,
+        index,
+        col_index,
+        None,
+        pool,
+        0,
+    );
+}
 
+/// Seeded and `cuts`-sliced variant of [`update_two_histograms_and_subtract`].
+#[allow(clippy::too_many_arguments)]
+pub fn update_two_histograms_and_subtract_seeded(
+    hist_tree: &[NodeHistogram],
+    parent_num: usize,
+    first_num: usize,
+    first_start: usize,
+    first_stop: usize,
+    second_num: usize,
+    second_start: usize,
+    second_stop: usize,
+    update_num: usize,
+    data: &Matrix<u16>,
+    grad: &[f32],
+    hess: Option<&[f32]>,
+    index: &[usize],
+    col_index: &[usize],
+    cuts: Option<&JaggedMatrix<f64>>,
+    pool: &ThreadPool,
+    seed: u64,
+) {
     check_node_indices(hist_tree.len(), &[parent_num, first_num, second_num], update_num);
     let first_hist = &hist_tree[first_num];
     let second_hist = &hist_tree[second_num];
@@ -833,40 +1033,54 @@ pub fn update_two_histograms_and_subtract(
     let first_index = &index[first_start..first_stop];
     let second_index = &index[second_start..second_stop];
     let n_samples = first_index.len() + second_index.len();
+    let num_threads = pool.current_num_threads();
 
-    if pool.current_num_threads() > 1 && n_samples >= 512 {
-        pool.scope(|s| {
-            for ((((&col, fh), sh), ph), uh) in col_index
-                .iter()
-                .zip(first_hist.data.iter())
-                .zip(second_hist.data.iter())
-                .zip(parent_hist.data.iter())
-                .zip(update_hist.data.iter())
-            {
-                let feature = data.get_col(col);
-                s.spawn(move |_| {
-                    // Build both children's histograms
+    if num_threads > 1 && n_samples >= 512 {
+        pool.install(|| {
+            col_index
+                .par_iter()
+                .zip(first_hist.data.par_iter())
+                .zip(second_hist.data.par_iter())
+                .zip(parent_hist.data.par_iter())
+                .zip(update_hist.data.par_iter())
+                .for_each(|((((&col, fh), sh), ph), uh)| {
+                    let (fhv, shv, phv, uhv) = match cuts {
+                        Some(c) => {
+                            let nb = c.get_col(col).len();
+                            (fh.sub_view(nb), sh.sub_view(nb), ph.sub_view(nb), uh.sub_view(nb))
+                        }
+                        None => (*fh, *sh, *ph, *uh),
+                    };
+                    let feature = data.get_col(col);
                     unsafe {
-                        fh.update(feature, sorted_grad, sorted_hess, first_index);
-                        sh.update(feature, sorted_grad, sorted_hess, second_index);
+                        fhv.update_seeded(feature, grad, hess, first_index, seed);
+                        shv.update_seeded(feature, grad, hess, second_index, seed);
                     }
-                    // Derive largest child via: update = parent - first - second
-                    subtract_feature_two_children(ph, fh, sh, uh);
+                    subtract_feature_two_children(&phv, &fhv, &shv, &uhv);
                 });
-            }
         });
     } else {
-        // Sequential fallback
         col_index
             .iter()
             .zip(first_hist.data.iter())
             .zip(second_hist.data.iter())
-            .for_each(|((&col, fh), sh)| unsafe {
+            .zip(parent_hist.data.iter())
+            .zip(update_hist.data.iter())
+            .for_each(|((((&col, fh), sh), ph), uh)| {
+                let (fhv, shv, phv, uhv) = match cuts {
+                    Some(c) => {
+                        let nb = c.get_col(col).len();
+                        (fh.sub_view(nb), sh.sub_view(nb), ph.sub_view(nb), uh.sub_view(nb))
+                    }
+                    None => (*fh, *sh, *ph, *uh),
+                };
                 let feature = data.get_col(col);
-                fh.update(feature, sorted_grad, sorted_hess, first_index);
-                sh.update(feature, sorted_grad, sorted_hess, second_index);
+                unsafe {
+                    fhv.update_seeded(feature, grad, hess, first_index, seed);
+                    shv.update_seeded(feature, grad, hess, second_index, seed);
+                }
+                subtract_feature_two_children(&phv, &fhv, &shv, &uhv);
             });
-        NodeHistogram::from_parent_two_children(hist_tree, parent_num, first_num, second_num, update_num);
     }
 }
 
@@ -913,15 +1127,6 @@ mod tests {
 
         println!("histogram:");
         println!("{:?}", hist_feat);
-        println!("histogram.cuts:");
-        println!(
-            "{:?}",
-            hist_feat
-                .data
-                .iter()
-                .map(|b| unsafe { b.get().as_ref().unwrap().cut_value })
-                .collect::<Vec<_>>()
-        );
         println!("feature_data:");
         println!("{:?}", data.get_col(col));
         println!("feature_data_bin_indices:");
@@ -1296,8 +1501,8 @@ mod tests {
         use crate::bin::Bin;
         use std::cell::UnsafeCell;
 
-        let shared_bins = [UnsafeCell::new(Bin::empty(0, f64::NAN))];
-        let child_bins = [UnsafeCell::new(Bin::empty(0, f64::NAN))];
+        let shared_bins = [UnsafeCell::new(Bin::empty())];
+        let child_bins = [UnsafeCell::new(Bin::empty())];
         let hist_tree = vec![
             NodeHistogram {
                 data: vec![FeatureHistogram { data: &shared_bins }],

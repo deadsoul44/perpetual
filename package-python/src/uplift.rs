@@ -94,6 +94,7 @@ impl UpliftBooster {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_data: PyReadonlyArray1<f64>,
         rows: usize,
         cols: usize,
@@ -105,7 +106,8 @@ impl UpliftBooster {
         let w_slice = w.as_slice()?;
         let y_slice = y.as_slice()?;
 
-        to_value_error(self.booster.fit(&data, w_slice, y_slice))?;
+        let booster = &mut self.booster;
+        to_value_error(py.detach(|| booster.fit(&data, w_slice, y_slice)))?;
         Ok(())
     }
 
@@ -118,7 +120,8 @@ impl UpliftBooster {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_data_slice = flat_data.as_slice()?;
         let data = Matrix::new(flat_data_slice, rows, cols);
-        let preds = self.booster.predict(&data);
+        let booster = &self.booster;
+        let preds = py.detach(|| booster.predict(&data));
         Ok(preds.into_pyarray(py))
     }
 

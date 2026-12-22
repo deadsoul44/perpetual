@@ -4,11 +4,11 @@
 //! missing-value imputation, ternary branches, and monotone constraints.
 use crate::bin::{Bin, sort_cat_bins_by_stat};
 use crate::booster::config::MissingNodeTreatment;
-use crate::constants::GENERALIZATION_THRESHOLD;
+use crate::constants::{GENERALIZATION_THRESHOLD, HESSIAN_EPS};
 use crate::constraints::{Constraint, ConstraintMap};
-use crate::data::{FloatData, Matrix};
+use crate::data::{FloatData, JaggedMatrix, Matrix};
 use crate::histogram::{
-    FeatureHistogram, NodeHistogram, update_histogram_and_subtract, update_two_histograms_and_subtract,
+    FeatureHistogram, NodeHistogram, update_histogram_and_subtract_seeded, update_two_histograms_and_subtract_seeded,
 };
 use crate::node::{NodeType, SplittableNode};
 use crate::tree::Tree;
@@ -17,7 +17,7 @@ use crate::utils::{
     gain_given_weight_const_hess, pivot_on_split, pivot_on_split_const_hess, pivot_on_split_exclude_missing,
     pivot_on_split_exclude_missing_const_hess,
 };
-use rayon::ThreadPool;
+use rayon::{ThreadPool, prelude::*};
 use std::borrow::BorrowMut;
 use std::cell::UnsafeCell;
 use std::collections::HashSet;
@@ -38,7 +38,10 @@ pub struct SplitInfo {
     pub right_node: NodeInfo,
     pub missing_node: MissingInfo,
     pub generalization: Option<f32>,
+    /// Bitset indexed by raw category value (`cut_value as usize`) for inference & serialization.
     pub left_cats: Option<Box<[u8]>>,
+    /// Bitset indexed by 1-based `u16` bin index (`bin_num`) for training-time `pivot_on_split`.
+    pub left_cats_bins: Option<Box<[u8]>>,
 }
 
 impl Default for SplitInfo {
@@ -53,6 +56,7 @@ impl Default for SplitInfo {
             missing_node: MissingInfo::None,
             generalization: None,
             left_cats: None,
+            left_cats_bins: None,
         }
     }
 }
@@ -179,6 +183,7 @@ pub trait Splitter {
         &self,
         node: &SplittableNode,
         col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
         is_const_hess: bool,
         hist_tree: &[NodeHistogram],
         pool: &ThreadPool,
@@ -197,58 +202,54 @@ pub trait Splitter {
         // Resolve function pointer once, outside the loop
         let best_feature_split = best_feature_split_callables(is_const_hess);
 
-        // The split evaluation per feature scans O(n_bins) bins (~256).
-        // For ≤16 features that's ≤4096 operations, which completes in ~5μs
-        // sequentially — less than the Rayon scope overhead (~11μs).
         if pool.current_num_threads() > 1 && col_index.len() > 16 {
-            pool.scope(|s| {
-                for (feat_idx, feature) in col_index.iter().enumerate() {
-                    // Check interaction constraints - skip disallowed features
-                    if allowed_features.is_some_and(|allowed| !allowed.contains(feature)) {
+            let sis = *split_info_slice;
+            pool.install(|| {
+                col_index.par_iter().enumerate().for_each(|(feat_idx, &feature)| {
+                    if allowed_features.is_some_and(|allowed| !allowed.contains(&feature)) {
                         unsafe {
-                            let split_info = split_info_slice.get_mut(feat_idx);
+                            let split_info = sis.get_mut(feat_idx);
                             split_info.split_gain = -1.0;
                         }
-                        continue;
+                        return;
                     }
-
-                    let fi = feat_idx;
-                    let f = *feature;
-                    let sis = *split_info_slice;
-                    s.spawn(move |_| {
-                        best_feature_split(
-                            node,
-                            fi,
-                            f,
-                            hist_node.data.get(fi).unwrap(),
-                            cat_index,
-                            constraint_map.get(&f),
-                            force_children_to_bound_parent,
-                            missing_node_treatment,
-                            allow_missing_splits,
-                            create_missing_branch,
-                            &sis,
-                        );
-                    });
-                }
+                    let col_cuts = cuts.get_col(feature);
+                    let fh = hist_node.data.get(feat_idx).unwrap().sub_view(col_cuts.len());
+                    best_feature_split(
+                        node,
+                        feat_idx,
+                        feature,
+                        &fh,
+                        col_cuts,
+                        cat_index,
+                        constraint_map.get(&feature),
+                        force_children_to_bound_parent,
+                        missing_node_treatment,
+                        allow_missing_splits,
+                        create_missing_branch,
+                        &sis,
+                    );
+                });
             });
         } else {
-            for (feat_idx, feature) in col_index.iter().enumerate() {
-                // Check interaction constraints - skip disallowed features
-                if allowed_features.is_some_and(|allowed| !allowed.contains(feature)) {
+            for (feat_idx, &feature) in col_index.iter().enumerate() {
+                if allowed_features.is_some_and(|allowed| !allowed.contains(&feature)) {
                     unsafe {
                         let split_info = split_info_slice.get_mut(feat_idx);
                         split_info.split_gain = -1.0;
                     }
                     continue;
                 }
+                let col_cuts = cuts.get_col(feature);
+                let fh = hist_node.data.get(feat_idx).unwrap().sub_view(col_cuts.len());
                 best_feature_split(
                     node,
                     feat_idx,
-                    *feature,
-                    hist_node.data.get(feat_idx).unwrap(),
+                    feature,
+                    &fh,
+                    col_cuts,
                     cat_index,
-                    constraint_map.get(feature),
+                    constraint_map.get(&feature),
                     force_children_to_bound_parent,
                     missing_node_treatment,
                     allow_missing_splits,
@@ -270,11 +271,13 @@ pub trait Splitter {
         node: &mut SplittableNode,
         index: &mut [usize],
         col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
         data: &Matrix<u16>,
         grad: &mut [f32],
         hess: Option<&mut [f32]>,
         pool: &ThreadPool,
         hist_tree: &[NodeHistogram],
+        seed: u64,
     ) -> Vec<SplittableNode>;
 
     /// Split the node, if we cant find a best split, we will need to
@@ -286,6 +289,7 @@ pub trait Splitter {
         node: &mut SplittableNode,
         index: &mut [usize],
         col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
         data: &Matrix<u16>,
         grad: &mut [f32],
         hess: Option<&mut [f32]>,
@@ -295,10 +299,12 @@ pub trait Splitter {
         cat_index: Option<&HashSet<usize>>,
         split_info_slice: &mut SplitInfoSlice,
         allowed_features: Option<&HashSet<usize>>,
+        seed: u64,
     ) -> Vec<SplittableNode> {
         self.best_split(
             node,
             col_index,
+            cuts,
             is_const_hess,
             hist_tree,
             pool,
@@ -311,7 +317,7 @@ pub trait Splitter {
 
         if split_info.split_gain > 0.0 {
             self.handle_split_info(
-                split_info, n_nodes, node, index, col_index, data, grad, hess, pool, hist_tree,
+                split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
             )
         } else {
             Vec::new()
@@ -363,7 +369,7 @@ impl MissingBranchSplitter {
         2
     }
     pub fn update_average_missing_nodes(tree: &mut Tree, node_idx: usize) -> f64 {
-        let node = &tree.nodes[&node_idx];
+        let node = &tree.nodes[node_idx];
 
         if node.is_leaf {
             return node.weight_value as f64;
@@ -374,35 +380,39 @@ impl MissingBranchSplitter {
         let current_node = node.num;
         let missing = node.missing_node;
 
-        let right_hessian = tree.nodes[&right].hessian_sum as f64;
+        let right_hessian = tree.nodes[right].hessian_sum as f64;
         let right_avg_weight = Self::update_average_missing_nodes(tree, right);
 
-        let left_hessian = tree.nodes[&left].hessian_sum as f64;
+        let left_hessian = tree.nodes[left].hessian_sum as f64;
         let left_avg_weight = Self::update_average_missing_nodes(tree, left);
 
         // This way this process supports missing branches that terminate (and will neutralize)
         // and then if missing is split further those values will have non-zero contributions.
-        let (missing_hessian, missing_avg_weight, missing_leaf) = if tree.nodes[&missing].is_leaf {
+        let (missing_hessian, missing_avg_weight, missing_leaf) = if tree.nodes[missing].is_leaf {
             (0., 0., true)
         } else {
             (
-                tree.nodes[&missing].hessian_sum as f64,
+                tree.nodes[missing].hessian_sum as f64,
                 Self::update_average_missing_nodes(tree, missing),
                 false,
             )
         };
 
-        let update =
+        let denom = left_hessian + right_hessian + missing_hessian;
+        let update = if denom > 0.0 {
             (right_avg_weight * right_hessian + left_avg_weight * left_hessian + missing_avg_weight * missing_hessian)
-                / (left_hessian + right_hessian + missing_hessian);
+                / denom
+        } else {
+            0.0
+        };
 
         // Update current node, and the missing value
-        if let Some(n) = tree.nodes.get_mut(&current_node) {
+        if let Some(n) = tree.nodes.get_mut(current_node) {
             n.weight_value = update as f32;
         }
         // Only update the missing node if it's a leaf, otherwise we will auto-update
         // them via the recursion called earlier.
-        if let Some(m) = tree.nodes.get_mut(&missing).filter(|_| missing_leaf) {
+        if let Some(m) = tree.nodes.get_mut(missing).filter(|_| missing_leaf) {
             m.weight_value = update as f32;
         }
 
@@ -448,20 +458,24 @@ impl Splitter for MissingBranchSplitter {
         node: &mut SplittableNode,
         index: &mut [usize],
         col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
         data: &Matrix<u16>,
         grad: &mut [f32],
         mut hess: Option<&mut [f32]>,
         pool: &ThreadPool,
         hist_tree: &[NodeHistogram],
+        seed: u64,
     ) -> Vec<SplittableNode> {
         let missing_child = *n_nodes;
         let left_child = missing_child + 1;
         let right_child = missing_child + 2;
 
-        // We need to move all of the index's above and below our
-        // split value.
-        // pivot the sub array that this node has on our split value
-        // Missing all falls to the bottom.
+        let train_cats_mask = split_info
+            .left_cats_bins
+            .as_deref()
+            .or(split_info.left_cats.as_deref())
+            .unwrap_or(&[]);
+
         let mut missing_split_idx: usize;
         let mut split_idx: usize;
         if let Some(hess_val) = &mut hess {
@@ -473,7 +487,7 @@ impl Splitter for MissingBranchSplitter {
                 hess_val,
                 data.get_col(split_info.split_feature),
                 split_info.split_bin,
-                split_info.left_cats.as_deref().unwrap_or(&[]),
+                train_cats_mask,
             );
         } else {
             (missing_split_idx, split_idx) = pivot_on_split_exclude_missing_const_hess(
@@ -483,7 +497,7 @@ impl Splitter for MissingBranchSplitter {
                 grad,
                 data.get_col(split_info.split_feature),
                 split_info.split_bin,
-                split_info.left_cats.as_deref().unwrap_or(&[]),
+                train_cats_mask,
             );
         }
 
@@ -533,11 +547,9 @@ impl Splitter for MissingBranchSplitter {
 
         // Build the histograms for the smaller node.
         if n_missing == 0 {
-            // If there are no missing records, we know the missing value
-            // will be a leaf, assign this node as a leaf.
             missing_is_leaf = true;
             if max_ == 1 {
-                update_histogram_and_subtract(
+                update_histogram_and_subtract_seeded(
                     hist_tree,
                     node.num,
                     right_child,
@@ -549,10 +561,12 @@ impl Splitter for MissingBranchSplitter {
                     hess.as_deref(),
                     index,
                     col_index,
+                    Some(cuts),
                     pool,
+                    seed,
                 );
             } else {
-                update_histogram_and_subtract(
+                update_histogram_and_subtract_seeded(
                     hist_tree,
                     node.num,
                     left_child,
@@ -564,12 +578,13 @@ impl Splitter for MissingBranchSplitter {
                     hess.as_deref(),
                     index,
                     col_index,
+                    Some(cuts),
                     pool,
+                    seed,
                 );
             }
         } else if max_ == 0 {
-            // Max is missing, calculate left + right, derive missing via subtraction.
-            update_two_histograms_and_subtract(
+            update_two_histograms_and_subtract_seeded(
                 hist_tree,
                 node.num,
                 left_child,
@@ -584,11 +599,12 @@ impl Splitter for MissingBranchSplitter {
                 hess.as_deref(),
                 index,
                 col_index,
+                Some(cuts),
                 pool,
+                seed,
             );
         } else if max_ == 1 {
-            // Max is left, calculate missing + right, derive left via subtraction.
-            update_two_histograms_and_subtract(
+            update_two_histograms_and_subtract_seeded(
                 hist_tree,
                 node.num,
                 missing_child,
@@ -603,11 +619,12 @@ impl Splitter for MissingBranchSplitter {
                 hess.as_deref(),
                 index,
                 col_index,
+                Some(cuts),
                 pool,
+                seed,
             );
         } else {
-            // right is the largest, calculate missing + left, derive right via subtraction.
-            update_two_histograms_and_subtract(
+            update_two_histograms_and_subtract_seeded(
                 hist_tree,
                 node.num,
                 missing_child,
@@ -622,7 +639,9 @@ impl Splitter for MissingBranchSplitter {
                 hess.as_deref(),
                 index,
                 col_index,
+                Some(cuts),
                 pool,
+                seed,
             );
         }
 
@@ -729,11 +748,13 @@ impl Splitter for MissingImputerSplitter {
         node: &mut SplittableNode,
         index: &mut [usize],
         col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
         data: &Matrix<u16>,
         grad: &mut [f32],
         mut hess: Option<&mut [f32]>,
         pool: &ThreadPool,
         hist_tree: &[NodeHistogram],
+        seed: u64,
     ) -> Vec<SplittableNode> {
         let left_child = *n_nodes;
         let right_child = left_child + 1;
@@ -744,14 +765,12 @@ impl Splitter for MissingImputerSplitter {
             _ => unreachable!(),
         };
 
-        // We need to move all of the index's above and below our
-        // split value.
-        // pivot the sub array that this node has on our split value
-        // Here we assign missing to a specific direction.
-        // This will need to be refactored once we add a
-        // separate missing branch.
-        //
-        // This function mutates index by swapping indices based on split bin
+        let train_cats_mask = split_info
+            .left_cats_bins
+            .as_deref()
+            .or(split_info.left_cats.as_deref())
+            .unwrap_or(&[]);
+
         let mut split_idx: usize;
         match hess {
             Some(ref mut hess_val) => {
@@ -764,7 +783,7 @@ impl Splitter for MissingImputerSplitter {
                     data.get_col(split_info.split_feature),
                     split_info.split_bin,
                     missing_right,
-                    split_info.left_cats.as_deref().unwrap_or(&[]),
+                    train_cats_mask,
                 );
             }
             None => {
@@ -776,7 +795,7 @@ impl Splitter for MissingImputerSplitter {
                     data.get_col(split_info.split_feature),
                     split_info.split_bin,
                     missing_right,
-                    split_info.left_cats.as_deref().unwrap_or(&[]),
+                    train_cats_mask,
                 );
             }
         }
@@ -786,16 +805,10 @@ impl Splitter for MissingImputerSplitter {
         let n_right = total_recs - split_idx;
         let n_left = total_recs - n_right;
 
-        // Now that we have calculated the number of records
-        // add the start index, to make the split_index
-        // relative to the entire index array
         split_idx += node.start_idx;
 
-        // Build histogram for the smaller child and derive the larger child's
-        // histogram via subtraction, all in a single Rayon scope for better
-        // cache locality and reduced synchronization overhead.
         if n_left < n_right {
-            update_histogram_and_subtract(
+            update_histogram_and_subtract_seeded(
                 hist_tree,
                 node.num,
                 left_child,
@@ -807,10 +820,12 @@ impl Splitter for MissingImputerSplitter {
                 hess.as_deref(),
                 index,
                 col_index,
+                Some(cuts),
                 pool,
+                seed,
             );
         } else {
-            update_histogram_and_subtract(
+            update_histogram_and_subtract_seeded(
                 hist_tree,
                 node.num,
                 right_child,
@@ -822,7 +837,9 @@ impl Splitter for MissingImputerSplitter {
                 hess.as_deref(),
                 index,
                 col_index,
+                Some(cuts),
                 pool,
+                seed,
             );
         }
 
@@ -858,6 +875,7 @@ type BestFeatureSplitFn = fn(
     usize,
     usize,
     &FeatureHistogram,
+    &[f64],
     Option<&HashSet<usize>>,
     Option<&Constraint>,
     bool,
@@ -875,6 +893,44 @@ pub fn best_feature_split_callables(is_const_hess: bool) -> BestFeatureSplitFn {
     }
 }
 
+#[inline]
+fn populate_cat_bitsets(split_info: &mut SplitInfo, all_cats: &[(usize, u16)]) {
+    if all_cats.is_empty() {
+        split_info.left_cats = None;
+        split_info.left_cats_bins = None;
+        return;
+    }
+
+    let max_cat = all_cats.iter().map(|&(c, _)| c).max().unwrap_or(0);
+    let needed_cat_bytes = (max_cat >> 3) + 1;
+    if split_info.left_cats.as_ref().is_none_or(|c| c.len() < needed_cat_bytes) {
+        split_info.left_cats = Some(vec![0u8; needed_cat_bytes].into_boxed_slice());
+    }
+    let left_cats_vec = split_info.left_cats.as_mut().unwrap();
+    left_cats_vec.fill(0);
+
+    let max_bin = all_cats.iter().map(|&(_, b)| b as usize).max().unwrap_or(0);
+    let needed_bin_bytes = (max_bin >> 3) + 1;
+    if split_info
+        .left_cats_bins
+        .as_ref()
+        .is_none_or(|c| c.len() < needed_bin_bytes)
+    {
+        split_info.left_cats_bins = Some(vec![0u8; needed_bin_bytes].into_boxed_slice());
+    }
+    let left_bins_vec = split_info.left_cats_bins.as_mut().unwrap();
+    left_bins_vec.fill(0);
+
+    for &(c_raw, b_num) in all_cats {
+        if b_num == split_info.split_bin {
+            break;
+        }
+        left_cats_vec[c_raw >> 3] |= 1u8 << (c_raw & 7);
+        let b_usize = b_num as usize;
+        left_bins_vec[b_usize >> 3] |= 1u8 << (b_usize & 7);
+    }
+}
+
 /// The feat_idx is the index of the feature in the histogram data.
 /// The feature is the index of the actual feature in the data.
 #[inline]
@@ -884,6 +940,7 @@ fn best_feature_split_const_hess(
     feat_idx: usize,
     feature: usize,
     hist_feat: &FeatureHistogram,
+    col_cuts: &[f64],
     cat_index: Option<&HashSet<usize>>,
     constraint: Option<&Constraint>,
     force_children_to_bound_parent: bool,
@@ -894,30 +951,42 @@ fn best_feature_split_const_hess(
 ) {
     let split_info = unsafe { split_info_slice.get_mut(feat_idx) };
     split_info.split_gain = -1.0;
+    split_info.left_cats = None;
+    split_info.left_cats_bins = None;
 
-    // Bounds inherited from monotonically constrained ancestors apply to every descendant,
-    // so the unconstrained fast paths below are only valid for nodes without such bounds.
+    if hist_feat.data.is_empty() {
+        return;
+    }
+
+    // `col_cuts` has `n_value_bins` cut values followed by `f64::MAX`, while `hist_feat.data`
+    // has bin 0 (missing) followed by `1..=n_value_bins`.
+    let n_value_bins = col_cuts
+        .len()
+        .saturating_sub(1)
+        .min(hist_feat.data.len().saturating_sub(1));
+
     let unbounded = node.lower_bound == f32::NEG_INFINITY && node.upper_bound == f32::INFINITY;
 
     let mut max_gain: Option<f32> = None;
-    let mut all_cats: Vec<usize> = Vec::new();
+    let mut all_cats: Vec<(usize, u16)> = Vec::new();
 
-    // For categorical features, we need to sort the bins.
-    let mut hist_vec: Vec<&UnsafeCell<Bin>> = Vec::new();
+    // For categorical features, sort non-empty bins by Fisher statistic.
+    let mut hist_vec: Vec<(u16, f64, &Bin)> = Vec::new();
     let is_categorical = if let Some(c_index) = cat_index {
         if c_index.contains(&feature) {
-            hist_vec = hist_feat.data[1..]
-                .iter()
-                .filter(|b| {
-                    let bin = unsafe { &*b.get() };
-                    bin.counts.iter().sum::<u32>() > 0 && !bin.cut_value.is_nan()
+            hist_vec = (0..n_value_bins)
+                .filter_map(|idx| {
+                    let bin = unsafe { &*hist_feat.data[idx + 1].get() };
+                    let cut_val = col_cuts[idx];
+                    if bin.counts.iter().sum::<u32>() > 0 && !cut_val.is_nan() {
+                        Some(((idx + 1) as u16, cut_val, bin))
+                    } else {
+                        None
+                    }
                 })
-                .collect::<Vec<_>>();
-            sort_cat_bins_by_stat(&mut hist_vec, true);
-            all_cats = hist_vec
-                .iter()
-                .map(|b| unsafe { &*b.get() }.cut_value as usize)
                 .collect();
+            sort_cat_bins_by_stat(&mut hist_vec, true);
+            all_cats = hist_vec.iter().map(|&(bnum, cval, _)| (cval as usize, bnum)).collect();
             true
         } else {
             false
@@ -926,15 +995,13 @@ fn best_feature_split_const_hess(
         false
     };
 
-    // We also know we will have a missing bin.
-    // We also know we will have a missing bin.
     let miss_bin = unsafe { hist_feat.data.get_unchecked(0).get().as_ref().unwrap() };
     let miss_grad_sum: f32 = miss_bin.g_folded.iter().sum();
     let miss_coun_sum: usize = miss_bin.counts.iter().sum::<u32>() as usize;
 
     let mut node_grad_sum = [0.0; 5];
     let mut node_coun_sum = [0_usize; 5];
-    for bin in hist_feat.data[1..].iter() {
+    for bin in hist_feat.data[1..=n_value_bins].iter() {
         let b = unsafe { &*bin.get() };
         for i in 0..5 {
             node_grad_sum[i] += b.g_folded[i];
@@ -964,16 +1031,52 @@ fn best_feature_split_const_hess(
     let mut cuml_counts_valid = [0_usize; 5];
 
     if is_categorical {
-        for bin in hist_vec {
-            let b: &Bin = unsafe { &*bin.get() };
-            // -- Inlined logic --
+        // Out-of-fold category orderings (4 training folds) to prevent target leakage into fold j
+        // on multi-category features (K > 4), shrunk toward the 4-fold node mean by 1 pseudo-sample.
+        let fold_orders: Option<[Vec<usize>; 5]> = if hist_vec.len() > 4 {
+            let k_len = hist_vec.len();
+            let totals: Vec<(f32, f32)> = hist_vec
+                .iter()
+                .map(|&(_, _, b)| (b.g_folded.iter().sum::<f32>(), b.counts.iter().sum::<u32>() as f32))
+                .collect();
+            Some(std::array::from_fn(|j| {
+                let prior_mean = if node_coun_train_sum[j] > 0 {
+                    node_grad_train_sum[j] / (node_coun_train_sum[j] as f32)
+                } else {
+                    0.0
+                };
+                let mut ord: Vec<usize> = (0..k_len).collect();
+                ord.sort_unstable_by(|&a, &b_idx| {
+                    let ba = hist_vec[a].2;
+                    let bb = hist_vec[b_idx].2;
+                    let ca = totals[a].1 - ba.counts[j] as f32;
+                    let cb = totals[b_idx].1 - bb.counts[j] as f32;
+                    let da = (totals[a].0 - ba.g_folded[j] + prior_mean) / (ca + 1.0);
+                    let db = (totals[b_idx].0 - bb.g_folded[j] + prior_mean) / (cb + 1.0);
+                    db.total_cmp(&da)
+                });
+                ord
+            }))
+        } else {
+            None
+        };
+
+        let mut full_cuml_grad: f32 = 0.0;
+        let mut full_cuml_coun: usize = 0;
+
+        for (step, &(bin_num, cut_val, b_full)) in hist_vec.iter().enumerate() {
             let left_gradient_train = cuml_gradient_train;
             let left_counts_train = cuml_counts_train;
             let left_gradient_valid = cuml_gradient_valid;
             let left_counts_valid = cuml_counts_valid;
 
-            let mut left_objs = [0.0; 5];
-            let mut right_objs = [0.0; 5];
+            let full_left_grad = full_cuml_grad;
+            let full_left_coun = full_cuml_coun;
+            let full_right_grad = node_grad_scalar_sum - full_left_grad;
+            let full_right_coun = node_coun_scalar_sum - full_left_coun;
+            full_cuml_grad += b_full.g_folded.iter().sum::<f32>();
+            full_cuml_coun += b_full.counts.iter().map(|&c| c as usize).sum::<usize>();
+
             let mut train_scores = [0.0; 5];
             let mut valid_scores = [0.0; 5];
             let mut n_folds: u8 = 0;
@@ -981,18 +1084,24 @@ fn best_feature_split_const_hess(
             let mut right_weights = [0.0; 5];
             #[allow(clippy::needless_late_init)]
             let generalization;
-            let b_grad_total: f32 = b.g_folded.iter().sum();
-            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
+
             for j in 0..5 {
+                let fb: &Bin = match &fold_orders {
+                    Some(orders) => hist_vec[orders[j][step]].2,
+                    None => b_full,
+                };
+                let fb_grad_total: f32 = fb.g_folded.iter().sum();
+                let fb_coun_total: usize = fb.counts.iter().map(|&c| c as usize).sum();
+
                 right_gradient_train[j] = node_grad_train_sum[j] - cuml_gradient_train[j];
                 right_counts_train[j] = node_coun_train_sum[j] - cuml_counts_train[j];
                 right_gradient_valid[j] = node_grad_sum[j] - cuml_gradient_valid[j];
                 right_counts_valid[j] = node_coun_sum[j] - cuml_counts_valid[j];
 
-                cuml_gradient_train[j] += b_grad_total - b.g_folded[j];
-                cuml_counts_train[j] += b_coun_total - b.counts[j] as usize;
-                cuml_gradient_valid[j] += b.g_folded[j];
-                cuml_counts_valid[j] += b.counts[j] as usize;
+                cuml_gradient_train[j] += fb_grad_total - fb.g_folded[j];
+                cuml_counts_train[j] += fb_coun_total - fb.counts[j] as usize;
+                cuml_gradient_valid[j] += fb.g_folded[j];
+                cuml_counts_valid[j] += fb.counts[j] as usize;
 
                 let left_c_train = left_counts_train[j];
                 let right_c_train = right_counts_train[j];
@@ -1054,8 +1163,6 @@ fn best_feature_split_const_hess(
                     + 0.5 * (left_counts_valid[j] as f32) * left_node.weight * left_node.weight;
                 let right_obj = right_gradient_valid[j] * right_node.weight
                     + 0.5 * (right_counts_valid[j] as f32) * right_node.weight * right_node.weight;
-                left_objs[j] = left_obj / left_counts_train[j] as f32;
-                right_objs[j] = right_obj / right_counts_train[j] as f32;
                 valid_scores[j] = (left_obj + right_obj) / (left_counts_valid[j] + right_counts_valid[j]) as f32;
                 train_scores[j] =
                     -0.5 * (left_node.gain + right_node.gain) / (left_counts_train[j] + right_counts_train[j]) as f32;
@@ -1080,12 +1187,12 @@ fn best_feature_split_const_hess(
 
             let split_result = if create_missing_branch {
                 evaluate_branch_split_const_hess(
-                    left_gradient_valid.iter().sum(),
+                    full_left_grad,
                     f32::NAN,
-                    left_counts_valid.iter().sum::<usize>(),
-                    right_gradient_valid.iter().sum(),
+                    full_left_coun,
+                    full_right_grad,
                     f32::NAN,
-                    right_counts_valid.iter().sum::<usize>(),
+                    full_right_coun,
                     miss_grad_sum,
                     f32::NAN,
                     miss_coun_sum,
@@ -1099,12 +1206,12 @@ fn best_feature_split_const_hess(
                 )
             } else {
                 evaluate_impute_split_const_hess(
-                    left_gradient_valid.iter().sum(),
+                    full_left_grad,
                     f32::NAN,
-                    left_counts_valid.iter().sum::<usize>(),
-                    right_gradient_valid.iter().sum(),
+                    full_left_coun,
+                    full_right_grad,
                     f32::NAN,
-                    right_counts_valid.iter().sum::<usize>(),
+                    full_right_coun,
                     miss_grad_sum,
                     f32::NAN,
                     miss_coun_sum,
@@ -1150,8 +1257,8 @@ fn best_feature_split_const_hess(
                 max_gain = Some(split_gain);
                 split_info.split_gain = split_gain;
                 split_info.split_feature = feature;
-                split_info.split_value = b.cut_value;
-                split_info.split_bin = b.num;
+                split_info.split_value = cut_val;
+                split_info.split_bin = bin_num;
                 split_info.left_node = left_node_info;
                 split_info.right_node = right_node_info;
                 split_info.missing_node = missing_info;
@@ -1165,8 +1272,6 @@ fn best_feature_split_const_hess(
         && matches!(constraint, None | Some(Constraint::Unconstrained))
     {
         // ── Fast path: no missing values, unconstrained, impute mode ──
-        // Inlines all weight/gain math, skips missing-direction logic,
-        // and defers NodeInfo construction to the winning bin only.
         let mut best_gain: f32 = 0.0;
         let mut best_left_weights = [0.0f32; 5];
         let mut best_right_weights = [0.0f32; 5];
@@ -1179,10 +1284,12 @@ fn best_feature_split_const_hess(
         let mut best_split_bin: u16 = 0;
         let mut found_split = false;
 
-        for bin in &hist_feat.data[1..] {
+        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
             let b = unsafe { &*bin.get() };
+            let cut_val = col_cuts[idx];
+            let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
-            if b_coun_total == 0 || b.cut_value.is_nan() {
+            if b_coun_total == 0 || cut_val.is_nan() {
                 continue;
             }
             let left_gradient_train = cuml_gradient_train;
@@ -1217,7 +1324,6 @@ fn best_feature_split_const_hess(
                     continue;
                 }
 
-                // Inline weight = -g / n, gain = -(2*g*w + n*w²)
                 let lw = -left_gradient_train[j] / left_c_train as f32;
                 let rw = -right_gradient_train[j] / right_c_train as f32;
                 let lg = -(2.0 * left_gradient_train[j] * lw + left_c_train as f32 * lw * lw);
@@ -1249,7 +1355,6 @@ fn best_feature_split_const_hess(
             }
             let generalization = Some(gen_val);
 
-            // Compute split gain from summed valid stats (no evaluate call needed)
             let tl_grad: f32 = left_gradient_valid.iter().sum();
             let tl_count: usize = left_counts_valid.iter().sum();
             let tr_grad: f32 = right_gradient_valid.iter().sum();
@@ -1274,13 +1379,12 @@ fn best_feature_split_const_hess(
                 best_left_coun_valid = left_counts_valid;
                 best_right_grad_valid = right_gradient_valid;
                 best_right_coun_valid = right_counts_valid;
-                best_cut_value = b.cut_value;
-                best_split_bin = b.num;
+                best_cut_value = cut_val;
+                best_split_bin = bin_num;
                 found_split = true;
             }
         }
 
-        // Construct NodeInfo only for the winning bin
         if found_split {
             let tl_grad: f32 = best_left_grad_valid.iter().sum();
             let tl_count: usize = best_left_coun_valid.iter().sum();
@@ -1319,25 +1423,29 @@ fn best_feature_split_const_hess(
         }
     } else if !create_missing_branch && unbounded && matches!(constraint, None | Some(Constraint::Unconstrained)) {
         // ── Fast path: missing present, unconstrained, impute mode ──
-        // Inlines weight/gain math and missing-direction logic without
-        // function-call overhead per bin.
         let mut best_gain: f32 = 0.0;
         let mut best_left_weights = [0.0f32; 5];
         let mut best_right_weights = [0.0f32; 5];
         let mut best_generalization: Option<f32> = None;
-        let mut best_left_grad_valid = [0.0f32; 5];
-        let mut best_left_coun_valid = [0usize; 5];
-        let mut best_right_grad_valid = [0.0f32; 5];
-        let mut best_right_coun_valid = [0usize; 5];
+        let mut best_tl_grad: f32 = 0.0;
+        let mut best_tl_count: usize = 0;
+        let mut best_tl_w: f32 = 0.0;
+        let mut best_tl_gain: f32 = 0.0;
+        let mut best_tr_grad: f32 = 0.0;
+        let mut best_tr_count: usize = 0;
+        let mut best_tr_w: f32 = 0.0;
+        let mut best_tr_gain: f32 = 0.0;
         let mut best_cut_value: f64 = 0.0;
         let mut best_split_bin: u16 = 0;
         let mut best_missing_info = MissingInfo::Right;
         let mut found_split = false;
 
-        for bin in &hist_feat.data[1..] {
+        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
             let b = unsafe { &*bin.get() };
+            let cut_val = col_cuts[idx];
+            let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
-            if b_coun_total == 0 || b.cut_value.is_nan() {
+            if b_coun_total == 0 || cut_val.is_nan() {
                 continue;
             }
             let left_gradient_train = cuml_gradient_train;
@@ -1350,7 +1458,6 @@ fn best_feature_split_const_hess(
             let mut n_folds: u8 = 0;
             let mut left_weights = [0.0f32; 5];
             let mut right_weights = [0.0f32; 5];
-            let mut missing_dir = MissingInfo::Right;
             let b_grad_total: f32 = b.g_folded.iter().sum();
 
             for j in 0..5 {
@@ -1373,13 +1480,11 @@ fn best_feature_split_const_hess(
                     continue;
                 }
 
-                // Inline weight = -g / n, gain = -(2gw + nw²)
                 let mut lw = -left_gradient_train[j] / left_c_train as f32;
                 let mut rw = -right_gradient_train[j] / right_c_train as f32;
                 let mut lg = -(2.0 * left_gradient_train[j] * lw + left_c_train as f32 * lw * lw);
                 let mut rg = -(2.0 * right_gradient_train[j] * rw + right_c_train as f32 * rw * rw);
 
-                // Missing-direction check (per-fold, using train stats)
                 if miss_grad_sum != 0.0 || miss_coun_sum != 0 {
                     let ml_g = left_gradient_train[j] + miss_grad_sum;
                     let ml_c = left_c_train + miss_coun_sum;
@@ -1392,15 +1497,11 @@ fn best_feature_split_const_hess(
                     let mr_gain = -(2.0 * mr_g * mr_w + mr_c as f32 * mr_w * mr_w);
 
                     if (mr_gain - rg) < (ml_gain - lg) {
-                        // Missing goes left
                         lw = ml_w;
                         lg = ml_gain;
-                        missing_dir = MissingInfo::Left;
                     } else {
-                        // Missing goes right
                         rw = mr_w;
                         rg = mr_gain;
-                        missing_dir = MissingInfo::Right;
                     }
                 }
 
@@ -1430,14 +1531,46 @@ fn best_feature_split_const_hess(
             }
             let generalization = Some(gen_val);
 
-            let tl_grad: f32 = left_gradient_valid.iter().sum();
-            let tl_count: usize = left_counts_valid.iter().sum();
-            let tr_grad: f32 = right_gradient_valid.iter().sum();
-            let tr_count: usize = right_counts_valid.iter().sum();
-            let tl_w = -tl_grad / tl_count as f32;
-            let tr_w = -tr_grad / tr_count as f32;
-            let tl_gain = -(2.0 * tl_grad * tl_w + tl_count as f32 * tl_w * tl_w);
-            let tr_gain = -(2.0 * tr_grad * tr_w + tr_count as f32 * tr_w * tr_w);
+            let mut tl_grad: f32 = left_gradient_valid.iter().sum();
+            let mut tl_count: usize = left_counts_valid.iter().sum();
+            let mut tr_grad: f32 = right_gradient_valid.iter().sum();
+            let mut tr_count: usize = right_counts_valid.iter().sum();
+            if (tl_count == 0 || tr_count == 0) && !allow_missing_splits {
+                continue;
+            }
+            let mut tl_w = if tl_count > 0 { -tl_grad / tl_count as f32 } else { 0.0 };
+            let mut tr_w = if tr_count > 0 { -tr_grad / tr_count as f32 } else { 0.0 };
+            let mut tl_gain = -(2.0 * tl_grad * tl_w + tl_count as f32 * tl_w * tl_w);
+            let mut tr_gain = -(2.0 * tr_grad * tr_w + tr_count as f32 * tr_w * tr_w);
+            let mut full_missing_dir = MissingInfo::Right;
+
+            // Include full-node missing values in the optimal child's statistics and gain
+            if miss_grad_sum != 0.0 || miss_coun_sum != 0 {
+                let ml_g = tl_grad + miss_grad_sum;
+                let ml_c = tl_count + miss_coun_sum;
+                let ml_w = if ml_c > 0 { -ml_g / ml_c as f32 } else { 0.0 };
+                let ml_gain = -(2.0 * ml_g * ml_w + ml_c as f32 * ml_w * ml_w);
+
+                let mr_g = tr_grad + miss_grad_sum;
+                let mr_c = tr_count + miss_coun_sum;
+                let mr_w = if mr_c > 0 { -mr_g / mr_c as f32 } else { 0.0 };
+                let mr_gain = -(2.0 * mr_g * mr_w + mr_c as f32 * mr_w * mr_w);
+
+                if (mr_gain - tr_gain) < (ml_gain - tl_gain) {
+                    tl_grad = ml_g;
+                    tl_count = ml_c;
+                    tl_w = ml_w;
+                    tl_gain = ml_gain;
+                    full_missing_dir = MissingInfo::Left;
+                } else {
+                    tr_grad = mr_g;
+                    tr_count = mr_c;
+                    tr_w = mr_w;
+                    tr_gain = mr_gain;
+                    full_missing_dir = MissingInfo::Right;
+                }
+            }
+
             let split_gain = tl_gain + tr_gain - node.gain_value;
             let split_gain = if split_gain.is_nan() { 0.0 } else { split_gain };
 
@@ -1450,47 +1583,42 @@ fn best_feature_split_const_hess(
                 best_left_weights = left_weights;
                 best_right_weights = right_weights;
                 best_generalization = generalization;
-                best_left_grad_valid = left_gradient_valid;
-                best_left_coun_valid = left_counts_valid;
-                best_right_grad_valid = right_gradient_valid;
-                best_right_coun_valid = right_counts_valid;
-                best_cut_value = b.cut_value;
-                best_split_bin = b.num;
-                best_missing_info = missing_dir;
+                best_tl_grad = tl_grad;
+                best_tl_count = tl_count;
+                best_tl_w = tl_w;
+                best_tl_gain = tl_gain;
+                best_tr_grad = tr_grad;
+                best_tr_count = tr_count;
+                best_tr_w = tr_w;
+                best_tr_gain = tr_gain;
+                best_cut_value = cut_val;
+                best_split_bin = bin_num;
+                best_missing_info = full_missing_dir;
                 found_split = true;
             }
         }
 
         if found_split {
-            let tl_grad: f32 = best_left_grad_valid.iter().sum();
-            let tl_count: usize = best_left_coun_valid.iter().sum();
-            let tr_grad: f32 = best_right_grad_valid.iter().sum();
-            let tr_count: usize = best_right_coun_valid.iter().sum();
-            let tl_w = -tl_grad / tl_count as f32;
-            let tr_w = -tr_grad / tr_count as f32;
-            let tl_gain = -(2.0 * tl_grad * tl_w + tl_count as f32 * tl_w * tl_w);
-            let tr_gain = -(2.0 * tr_grad * tr_w + tr_count as f32 * tr_w * tr_w);
-
             max_gain = Some(best_gain);
             split_info.split_gain = best_gain;
             split_info.split_feature = feature;
             split_info.split_value = best_cut_value;
             split_info.split_bin = best_split_bin;
             split_info.left_node = NodeInfo {
-                grad: tl_grad,
-                gain: tl_gain,
-                cover: tl_count as f32,
-                counts: tl_count,
-                weight: tl_w,
+                grad: best_tl_grad,
+                gain: best_tl_gain,
+                cover: best_tl_count as f32,
+                counts: best_tl_count,
+                weight: best_tl_w,
                 bounds: (node.lower_bound, node.upper_bound),
                 weights: best_left_weights,
             };
             split_info.right_node = NodeInfo {
-                grad: tr_grad,
-                gain: tr_gain,
-                cover: tr_count as f32,
-                counts: tr_count,
-                weight: tr_w,
+                grad: best_tr_grad,
+                gain: best_tr_gain,
+                cover: best_tr_count as f32,
+                counts: best_tr_count,
+                weight: best_tr_w,
                 bounds: (node.lower_bound, node.upper_bound),
                 weights: best_right_weights,
             };
@@ -1498,10 +1626,13 @@ fn best_feature_split_const_hess(
             split_info.generalization = best_generalization;
         }
     } else {
-        // ── Slow path: constraints, missing values, or missing branches ──
-        for bin in &hist_feat.data[1..] {
+        // ── Slow path: constraints or missing branches ──
+        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
             let b = unsafe { &*bin.get() };
-            if b.counts.iter().map(|&c| c as usize).sum::<usize>() == 0 || b.cut_value.is_nan() {
+            let cut_val = col_cuts[idx];
+            let bin_num = (idx + 1) as u16;
+            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
+            if b_coun_total == 0 || cut_val.is_nan() {
                 continue;
             }
             let left_gradient_train = cuml_gradient_train;
@@ -1509,8 +1640,6 @@ fn best_feature_split_const_hess(
             let left_gradient_valid = cuml_gradient_valid;
             let left_counts_valid = cuml_counts_valid;
 
-            let mut left_objs = [0.0; 5];
-            let mut right_objs = [0.0; 5];
             let mut train_scores = [0.0; 5];
             let mut valid_scores = [0.0; 5];
             let mut n_folds: u8 = 0;
@@ -1519,7 +1648,6 @@ fn best_feature_split_const_hess(
             #[allow(clippy::needless_late_init)]
             let generalization;
             let b_grad_total: f32 = b.g_folded.iter().sum();
-            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
             for j in 0..5 {
                 right_gradient_train[j] = node_grad_train_sum[j] - cuml_gradient_train[j];
                 right_counts_train[j] = node_coun_train_sum[j] - cuml_counts_train[j];
@@ -1591,8 +1719,6 @@ fn best_feature_split_const_hess(
                     + 0.5 * (left_counts_valid[j] as f32) * left_node.weight * left_node.weight;
                 let right_obj = right_gradient_valid[j] * right_node.weight
                     + 0.5 * (right_counts_valid[j] as f32) * right_node.weight * right_node.weight;
-                left_objs[j] = left_obj / left_counts_train[j] as f32;
-                right_objs[j] = right_obj / right_counts_train[j] as f32;
                 valid_scores[j] = (left_obj + right_obj) / (left_counts_valid[j] + right_counts_valid[j]) as f32;
                 train_scores[j] =
                     -0.5 * (left_node.gain + right_node.gain) / (left_counts_train[j] + right_counts_train[j]) as f32;
@@ -1687,8 +1813,8 @@ fn best_feature_split_const_hess(
                 max_gain = Some(split_gain);
                 split_info.split_gain = split_gain;
                 split_info.split_feature = feature;
-                split_info.split_value = b.cut_value;
-                split_info.split_bin = b.num;
+                split_info.split_value = cut_val;
+                split_info.split_bin = bin_num;
                 split_info.left_node = left_node_info;
                 split_info.right_node = right_node_info;
                 split_info.missing_node = missing_info;
@@ -1698,25 +1824,7 @@ fn best_feature_split_const_hess(
     }
 
     if max_gain.is_some() {
-        if all_cats.is_empty() {
-            split_info.left_cats = None;
-        } else {
-            let max_cat = all_cats.iter().max().copied().unwrap_or(0);
-            let needed_bytes = (max_cat >> 3) + 1;
-            if split_info.left_cats.as_ref().is_none_or(|c| c.len() < needed_bytes) {
-                split_info.left_cats = Some(vec![0u8; needed_bytes].into_boxed_slice());
-            }
-            let left_cats_vec = split_info.left_cats.as_mut().unwrap();
-            left_cats_vec.fill(0);
-            for c in all_cats.iter() {
-                if *c == split_info.split_value as usize {
-                    break;
-                }
-                let byte_idx = c >> 3;
-                let bit_idx = c & 7;
-                left_cats_vec[byte_idx] |= (1 << bit_idx) as u8;
-            }
-        }
+        populate_cat_bitsets(split_info, &all_cats);
     }
 }
 
@@ -1729,6 +1837,7 @@ fn best_feature_split_var_hess(
     feat_idx: usize,
     feature: usize,
     hist_feat: &FeatureHistogram,
+    col_cuts: &[f64],
     cat_index: Option<&HashSet<usize>>,
     constraint: Option<&Constraint>,
     force_children_to_bound_parent: bool,
@@ -1739,30 +1848,40 @@ fn best_feature_split_var_hess(
 ) {
     let split_info = unsafe { split_info_slice.get_mut(feat_idx) };
     split_info.split_gain = -1.0;
+    split_info.left_cats = None;
+    split_info.left_cats_bins = None;
 
-    // Bounds inherited from monotonically constrained ancestors apply to every descendant,
-    // so the unconstrained fast paths below are only valid for nodes without such bounds.
+    if hist_feat.data.is_empty() {
+        return;
+    }
+
+    let n_value_bins = col_cuts
+        .len()
+        .saturating_sub(1)
+        .min(hist_feat.data.len().saturating_sub(1));
+
     let unbounded = node.lower_bound == f32::NEG_INFINITY && node.upper_bound == f32::INFINITY;
 
     let mut max_gain: Option<f32> = None;
-    let mut all_cats: Vec<usize> = Vec::new();
+    let mut all_cats: Vec<(usize, u16)> = Vec::new();
 
-    // For categorical features, we need to sort the bins.
-    let mut hist_vec: Vec<&UnsafeCell<Bin>> = Vec::new();
+    // For categorical features, sort non-empty bins by Fisher statistic.
+    let mut hist_vec: Vec<(u16, f64, &Bin)> = Vec::new();
     let is_categorical = if let Some(c_index) = cat_index {
         if c_index.contains(&feature) {
-            hist_vec = hist_feat.data[1..]
-                .iter()
-                .filter(|b| {
-                    let bin = unsafe { &*b.get() };
-                    bin.counts.iter().sum::<u32>() > 0 && !bin.cut_value.is_nan()
+            hist_vec = (0..n_value_bins)
+                .filter_map(|idx| {
+                    let bin = unsafe { &*hist_feat.data[idx + 1].get() };
+                    let cut_val = col_cuts[idx];
+                    if bin.counts.iter().sum::<u32>() > 0 && !cut_val.is_nan() {
+                        Some(((idx + 1) as u16, cut_val, bin))
+                    } else {
+                        None
+                    }
                 })
-                .collect::<Vec<_>>();
-            sort_cat_bins_by_stat(&mut hist_vec, false);
-            all_cats = hist_vec
-                .iter()
-                .map(|b| unsafe { &*b.get() }.cut_value as usize)
                 .collect();
+            sort_cat_bins_by_stat(&mut hist_vec, false);
+            all_cats = hist_vec.iter().map(|&(bnum, cval, _)| (cval as usize, bnum)).collect();
             true
         } else {
             false
@@ -1771,7 +1890,6 @@ fn best_feature_split_var_hess(
         false
     };
 
-    // We also know we will have a missing bin.
     let miss_bin = unsafe { hist_feat.data.get_unchecked(0).get().as_ref().unwrap() };
     let miss_grad_sum: f32 = miss_bin.g_folded.iter().sum();
     let miss_hess_sum: f32 = miss_bin.h_folded.iter().sum();
@@ -1780,7 +1898,7 @@ fn best_feature_split_var_hess(
     let mut node_grad_sum = [0.0; 5];
     let mut node_hess_sum = [0.0; 5];
     let mut node_coun_sum = [0_usize; 5];
-    for bin in hist_feat.data[1..].iter() {
+    for bin in hist_feat.data[1..=n_value_bins].iter() {
         let b = unsafe { &*bin.get() };
         for i in 0..5 {
             node_grad_sum[i] += b.g_folded[i];
@@ -1793,7 +1911,6 @@ fn best_feature_split_var_hess(
     let node_hess_scalar_sum: f32 = node_hess_sum.iter().sum();
     let node_coun_scalar_sum: usize = node_coun_sum.iter().sum();
 
-    // Pre-calculate node training sums
     let mut node_grad_train_sum = [0.0; 5];
     let mut node_hess_train_sum = [0.0; 5];
     let mut node_coun_train_sum = [0_usize; 5];
@@ -1818,9 +1935,44 @@ fn best_feature_split_var_hess(
     let mut cuml_counts_valid = [0_usize; 5];
 
     if is_categorical {
-        for bin in hist_vec {
-            let b: &Bin = unsafe { &*bin.get() };
-            // -- Inlined process_bin logic --
+        let fold_orders: Option<[Vec<usize>; 5]> = if hist_vec.len() > 4 {
+            let k_len = hist_vec.len();
+            let totals: Vec<(f32, f32)> = hist_vec
+                .iter()
+                .map(|&(_, _, b)| (b.g_folded.iter().sum::<f32>(), b.h_folded.iter().sum::<f32>()))
+                .collect();
+            Some(std::array::from_fn(|j| {
+                let tau = if node_coun_train_sum[j] > 0 {
+                    (node_hess_train_sum[j] / (node_coun_train_sum[j] as f32)).max(HESSIAN_EPS)
+                } else {
+                    HESSIAN_EPS
+                };
+                let prior_num = if node_hess_train_sum[j] > HESSIAN_EPS {
+                    tau * (node_grad_train_sum[j] / node_hess_train_sum[j])
+                } else {
+                    0.0
+                };
+                let mut ord: Vec<usize> = (0..k_len).collect();
+                ord.sort_unstable_by(|&a, &b_idx| {
+                    let ba = hist_vec[a].2;
+                    let bb = hist_vec[b_idx].2;
+                    let ha = (totals[a].1 - ba.h_folded[j]).max(0.0);
+                    let hb = (totals[b_idx].1 - bb.h_folded[j]).max(0.0);
+                    let da = (totals[a].0 - ba.g_folded[j] + prior_num) / (ha + tau);
+                    let db = (totals[b_idx].0 - bb.g_folded[j] + prior_num) / (hb + tau);
+                    db.total_cmp(&da)
+                });
+                ord
+            }))
+        } else {
+            None
+        };
+
+        let mut full_cuml_grad: f32 = 0.0;
+        let mut full_cuml_hess: f32 = 0.0;
+        let mut full_cuml_coun: usize = 0;
+
+        for (step, &(bin_num, cut_val, b_full)) in hist_vec.iter().enumerate() {
             let left_gradient_train = cuml_gradient_train;
             let left_hessian_train = cuml_hessian_train;
             let left_counts_train = cuml_counts_train;
@@ -1828,8 +1980,16 @@ fn best_feature_split_var_hess(
             let left_hessian_valid = cuml_hessian_valid;
             let left_counts_valid = cuml_counts_valid;
 
-            let mut left_objs = [0.0; 5];
-            let mut right_objs = [0.0; 5];
+            let full_left_grad = full_cuml_grad;
+            let full_left_hess = full_cuml_hess;
+            let full_left_coun = full_cuml_coun;
+            let full_right_grad = node_grad_scalar_sum - full_left_grad;
+            let full_right_hess = node_hess_scalar_sum - full_left_hess;
+            let full_right_coun = node_coun_scalar_sum - full_left_coun;
+            full_cuml_grad += b_full.g_folded.iter().sum::<f32>();
+            full_cuml_hess += b_full.h_folded.iter().sum::<f32>();
+            full_cuml_coun += b_full.counts.iter().map(|&c| c as usize).sum::<usize>();
+
             let mut train_scores = [0.0; 5];
             let mut valid_scores = [0.0; 5];
             let mut n_folds: u8 = 0;
@@ -1837,10 +1997,16 @@ fn best_feature_split_var_hess(
             let mut right_weights = [0.0; 5];
             #[allow(clippy::needless_late_init)]
             let generalization;
-            let b_grad_total: f32 = b.g_folded.iter().sum();
-            let b_hess_total: f32 = b.h_folded.iter().sum();
-            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
+
             for j in 0..5 {
+                let fb: &Bin = match &fold_orders {
+                    Some(orders) => hist_vec[orders[j][step]].2,
+                    None => b_full,
+                };
+                let fb_grad_total: f32 = fb.g_folded.iter().sum();
+                let fb_hess_total: f32 = fb.h_folded.iter().sum();
+                let fb_coun_total: usize = fb.counts.iter().map(|&c| c as usize).sum();
+
                 right_gradient_train[j] = node_grad_train_sum[j] - cuml_gradient_train[j];
                 right_hessian_train[j] = node_hess_train_sum[j] - cuml_hessian_train[j];
                 right_counts_train[j] = node_coun_train_sum[j] - cuml_counts_train[j];
@@ -1848,12 +2014,12 @@ fn best_feature_split_var_hess(
                 right_hessian_valid[j] = node_hess_sum[j] - cuml_hessian_valid[j];
                 right_counts_valid[j] = node_coun_sum[j] - cuml_counts_valid[j];
 
-                cuml_gradient_train[j] += b_grad_total - b.g_folded[j];
-                cuml_hessian_train[j] += b_hess_total - b.h_folded[j];
-                cuml_counts_train[j] += b_coun_total - b.counts[j] as usize;
-                cuml_gradient_valid[j] += b.g_folded[j];
-                cuml_hessian_valid[j] += b.h_folded[j];
-                cuml_counts_valid[j] += b.counts[j] as usize;
+                cuml_gradient_train[j] += fb_grad_total - fb.g_folded[j];
+                cuml_hessian_train[j] += fb_hess_total - fb.h_folded[j];
+                cuml_counts_train[j] += fb_coun_total - fb.counts[j] as usize;
+                cuml_gradient_valid[j] += fb.g_folded[j];
+                cuml_hessian_valid[j] += fb.h_folded[j];
+                cuml_counts_valid[j] += fb.counts[j] as usize;
 
                 let left_c_train = left_counts_train[j];
                 let right_c_train = right_counts_train[j];
@@ -1915,8 +2081,6 @@ fn best_feature_split_var_hess(
                     + 0.5 * left_hessian_valid[j] * left_node.weight * left_node.weight;
                 let right_obj = right_gradient_valid[j] * right_node.weight
                     + 0.5 * right_hessian_valid[j] * right_node.weight * right_node.weight;
-                left_objs[j] = left_obj / left_counts_train[j] as f32;
-                right_objs[j] = right_obj / right_counts_train[j] as f32;
                 valid_scores[j] = (left_obj + right_obj) / (left_counts_valid[j] + right_counts_valid[j]) as f32;
                 train_scores[j] =
                     -0.5 * (left_node.gain + right_node.gain) / (left_counts_train[j] + right_counts_train[j]) as f32;
@@ -1941,12 +2105,12 @@ fn best_feature_split_var_hess(
 
             let split_result = if create_missing_branch {
                 evaluate_branch_split_var_hess(
-                    left_gradient_valid.iter().sum(),
-                    left_hessian_valid.iter().sum::<f32>(),
-                    left_counts_valid.iter().sum::<usize>(),
-                    right_gradient_valid.iter().sum(),
-                    right_hessian_valid.iter().sum::<f32>(),
-                    right_counts_valid.iter().sum::<usize>(),
+                    full_left_grad,
+                    full_left_hess,
+                    full_left_coun,
+                    full_right_grad,
+                    full_right_hess,
+                    full_right_coun,
                     miss_grad_sum,
                     miss_hess_sum,
                     miss_coun_sum,
@@ -1960,12 +2124,12 @@ fn best_feature_split_var_hess(
                 )
             } else {
                 evaluate_impute_split_var_hess(
-                    left_gradient_valid.iter().sum(),
-                    left_hessian_valid.iter().sum::<f32>(),
-                    left_counts_valid.iter().sum::<usize>(),
-                    right_gradient_valid.iter().sum(),
-                    right_hessian_valid.iter().sum::<f32>(),
-                    right_counts_valid.iter().sum::<usize>(),
+                    full_left_grad,
+                    full_left_hess,
+                    full_left_coun,
+                    full_right_grad,
+                    full_right_hess,
+                    full_right_coun,
                     miss_grad_sum,
                     miss_hess_sum,
                     miss_coun_sum,
@@ -2011,8 +2175,8 @@ fn best_feature_split_var_hess(
                 max_gain = Some(split_gain);
                 split_info.split_gain = split_gain;
                 split_info.split_feature = feature;
-                split_info.split_value = b.cut_value;
-                split_info.split_bin = b.num;
+                split_info.split_value = cut_val;
+                split_info.split_bin = bin_num;
                 split_info.left_node = left_node_info;
                 split_info.right_node = right_node_info;
                 split_info.missing_node = missing_info;
@@ -2042,9 +2206,12 @@ fn best_feature_split_var_hess(
         let mut best_split_bin: u16 = 0;
         let mut found_split = false;
 
-        for bin in &hist_feat.data[1..] {
+        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
             let b = unsafe { &*bin.get() };
-            if b.counts.iter().map(|&c| c as usize).sum::<usize>() == 0 || b.cut_value.is_nan() {
+            let cut_val = col_cuts[idx];
+            let bin_num = (idx + 1) as u16;
+            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
+            if b_coun_total == 0 || cut_val.is_nan() {
                 continue;
             }
             let left_gradient_train = cuml_gradient_train;
@@ -2061,7 +2228,6 @@ fn best_feature_split_var_hess(
             let mut right_weights = [0.0f32; 5];
             let b_grad_total: f32 = b.g_folded.iter().sum();
             let b_hess_total: f32 = b.h_folded.iter().sum();
-            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
 
             for j in 0..5 {
                 right_gradient_train[j] = node_grad_train_sum[j] - cuml_gradient_train[j];
@@ -2087,7 +2253,6 @@ fn best_feature_split_var_hess(
                     continue;
                 }
 
-                // Inline weight = -g / (h + eps), gain = -(2*g*w + (h+eps)*w²)
                 let lh = left_hessian_train[j] + hessian_eps;
                 let rh = right_hessian_train[j] + hessian_eps;
                 let lw = -left_gradient_train[j] / lh;
@@ -2121,7 +2286,6 @@ fn best_feature_split_var_hess(
             }
             let generalization = Some(gen_val);
 
-            // Compute split gain from summed valid stats
             let tl_grad: f32 = left_gradient_valid.iter().sum();
             let tl_hess: f32 = left_hessian_valid.iter().sum();
             let tr_grad: f32 = right_gradient_valid.iter().sum();
@@ -2150,8 +2314,8 @@ fn best_feature_split_var_hess(
                 best_right_grad_valid = right_gradient_valid;
                 best_right_hess_valid = right_hessian_valid;
                 best_right_coun_valid = right_counts_valid;
-                best_cut_value = b.cut_value;
-                best_split_bin = b.num;
+                best_cut_value = cut_val;
+                best_split_bin = bin_num;
                 found_split = true;
             }
         }
@@ -2203,20 +2367,27 @@ fn best_feature_split_var_hess(
         let mut best_left_weights = [0.0f32; 5];
         let mut best_right_weights = [0.0f32; 5];
         let mut best_generalization: Option<f32> = None;
-        let mut best_left_grad_valid = [0.0f32; 5];
-        let mut best_left_hess_valid = [0.0f32; 5];
-        let mut best_left_coun_valid = [0usize; 5];
-        let mut best_right_grad_valid = [0.0f32; 5];
-        let mut best_right_hess_valid = [0.0f32; 5];
-        let mut best_right_coun_valid = [0usize; 5];
+        let mut best_tl_grad: f32 = 0.0;
+        let mut best_tl_hess: f32 = 0.0;
+        let mut best_tl_count: usize = 0;
+        let mut best_tl_w: f32 = 0.0;
+        let mut best_tl_gain: f32 = 0.0;
+        let mut best_tr_grad: f32 = 0.0;
+        let mut best_tr_hess: f32 = 0.0;
+        let mut best_tr_count: usize = 0;
+        let mut best_tr_w: f32 = 0.0;
+        let mut best_tr_gain: f32 = 0.0;
         let mut best_cut_value: f64 = 0.0;
         let mut best_split_bin: u16 = 0;
         let mut best_missing_info = MissingInfo::Right;
         let mut found_split = false;
 
-        for bin in &hist_feat.data[1..] {
+        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
             let b = unsafe { &*bin.get() };
-            if b.counts.iter().map(|&c| c as usize).sum::<usize>() == 0 || b.cut_value.is_nan() {
+            let cut_val = col_cuts[idx];
+            let bin_num = (idx + 1) as u16;
+            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
+            if b_coun_total == 0 || cut_val.is_nan() {
                 continue;
             }
             let left_gradient_train = cuml_gradient_train;
@@ -2231,10 +2402,8 @@ fn best_feature_split_var_hess(
             let mut n_folds: u8 = 0;
             let mut left_weights = [0.0f32; 5];
             let mut right_weights = [0.0f32; 5];
-            let mut missing_dir = MissingInfo::Right;
             let b_grad_total: f32 = b.g_folded.iter().sum();
             let b_hess_total: f32 = b.h_folded.iter().sum();
-            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
 
             for j in 0..5 {
                 right_gradient_train[j] = node_grad_train_sum[j] - cuml_gradient_train[j];
@@ -2263,14 +2432,12 @@ fn best_feature_split_var_hess(
                 let left_h = left_hessian_train[j];
                 let right_h = right_hessian_train[j];
 
-                // Inline weight = -g / (h + eps), gain = -(2gw + (h+eps)w²)
                 let mut lw = -left_gradient_train[j] / (left_h + hessian_eps);
                 let mut rw = -right_gradient_train[j] / (right_h + hessian_eps);
                 let mut lg = -(2.0 * left_gradient_train[j] * lw + (left_h + hessian_eps) * lw * lw);
                 let mut rg = -(2.0 * right_gradient_train[j] * rw + (right_h + hessian_eps) * rw * rw);
 
-                // Missing-direction check
-                if miss_grad_sum != 0.0 || miss_hess_sum != 0.0 {
+                if miss_grad_sum != 0.0 || miss_hess_sum != 0.0 || miss_coun_sum != 0 {
                     let ml_g = left_gradient_train[j] + miss_grad_sum;
                     let ml_h = left_h + miss_hess_sum;
                     let ml_w = -ml_g / (ml_h + hessian_eps);
@@ -2284,11 +2451,9 @@ fn best_feature_split_var_hess(
                     if (mr_gain - rg) < (ml_gain - lg) {
                         lw = ml_w;
                         lg = ml_gain;
-                        missing_dir = MissingInfo::Left;
                     } else {
                         rw = mr_w;
                         rg = mr_gain;
-                        missing_dir = MissingInfo::Right;
                     }
                 }
 
@@ -2318,16 +2483,50 @@ fn best_feature_split_var_hess(
             }
             let generalization = Some(gen_val);
 
-            let tl_grad: f32 = left_gradient_valid.iter().sum();
-            let tl_hess: f32 = left_hessian_valid.iter().sum();
-            let _tl_count: usize = left_counts_valid.iter().sum();
-            let tr_grad: f32 = right_gradient_valid.iter().sum();
-            let tr_hess: f32 = right_hessian_valid.iter().sum();
-            let _tr_count: usize = right_counts_valid.iter().sum();
-            let tl_w = -tl_grad / (tl_hess + hessian_eps);
-            let tr_w = -tr_grad / (tr_hess + hessian_eps);
-            let tl_gain = -(2.0 * tl_grad * tl_w + (tl_hess + hessian_eps) * tl_w * tl_w);
-            let tr_gain = -(2.0 * tr_grad * tr_w + (tr_hess + hessian_eps) * tr_w * tr_w);
+            let mut tl_grad: f32 = left_gradient_valid.iter().sum();
+            let mut tl_hess: f32 = left_hessian_valid.iter().sum();
+            let mut tl_count: usize = left_counts_valid.iter().sum();
+            let mut tr_grad: f32 = right_gradient_valid.iter().sum();
+            let mut tr_hess: f32 = right_hessian_valid.iter().sum();
+            let mut tr_count: usize = right_counts_valid.iter().sum();
+            if (tl_count == 0 || tr_count == 0) && !allow_missing_splits {
+                continue;
+            }
+            let mut tl_w = -tl_grad / (tl_hess + hessian_eps);
+            let mut tr_w = -tr_grad / (tr_hess + hessian_eps);
+            let mut tl_gain = -(2.0 * tl_grad * tl_w + (tl_hess + hessian_eps) * tl_w * tl_w);
+            let mut tr_gain = -(2.0 * tr_grad * tr_w + (tr_hess + hessian_eps) * tr_w * tr_w);
+            let mut full_missing_dir = MissingInfo::Right;
+
+            // Include full-node missing values in the optimal child's statistics and gain
+            if miss_grad_sum != 0.0 || miss_hess_sum != 0.0 || miss_coun_sum != 0 {
+                let ml_g = tl_grad + miss_grad_sum;
+                let ml_h = tl_hess + miss_hess_sum;
+                let ml_w = -ml_g / (ml_h + hessian_eps);
+                let ml_gain = -(2.0 * ml_g * ml_w + (ml_h + hessian_eps) * ml_w * ml_w);
+
+                let mr_g = tr_grad + miss_grad_sum;
+                let mr_h = tr_hess + miss_hess_sum;
+                let mr_w = -mr_g / (mr_h + hessian_eps);
+                let mr_gain = -(2.0 * mr_g * mr_w + (mr_h + hessian_eps) * mr_w * mr_w);
+
+                if (mr_gain - tr_gain) < (ml_gain - tl_gain) {
+                    tl_grad = ml_g;
+                    tl_hess = ml_h;
+                    tl_count += miss_coun_sum;
+                    tl_w = ml_w;
+                    tl_gain = ml_gain;
+                    full_missing_dir = MissingInfo::Left;
+                } else {
+                    tr_grad = mr_g;
+                    tr_hess = mr_h;
+                    tr_count += miss_coun_sum;
+                    tr_w = mr_w;
+                    tr_gain = mr_gain;
+                    full_missing_dir = MissingInfo::Right;
+                }
+            }
+
             let split_gain = tl_gain + tr_gain - node.gain_value;
             let split_gain = if split_gain.is_nan() { 0.0 } else { split_gain };
 
@@ -2340,51 +2539,44 @@ fn best_feature_split_var_hess(
                 best_left_weights = left_weights;
                 best_right_weights = right_weights;
                 best_generalization = generalization;
-                best_left_grad_valid = left_gradient_valid;
-                best_left_hess_valid = left_hessian_valid;
-                best_left_coun_valid = left_counts_valid;
-                best_right_grad_valid = right_gradient_valid;
-                best_right_hess_valid = right_hessian_valid;
-                best_right_coun_valid = right_counts_valid;
-                best_cut_value = b.cut_value;
-                best_split_bin = b.num;
-                best_missing_info = missing_dir;
+                best_tl_grad = tl_grad;
+                best_tl_hess = tl_hess;
+                best_tl_count = tl_count;
+                best_tl_w = tl_w;
+                best_tl_gain = tl_gain;
+                best_tr_grad = tr_grad;
+                best_tr_hess = tr_hess;
+                best_tr_count = tr_count;
+                best_tr_w = tr_w;
+                best_tr_gain = tr_gain;
+                best_cut_value = cut_val;
+                best_split_bin = bin_num;
+                best_missing_info = full_missing_dir;
                 found_split = true;
             }
         }
 
         if found_split {
-            let tl_grad: f32 = best_left_grad_valid.iter().sum();
-            let tl_hess: f32 = best_left_hess_valid.iter().sum();
-            let tl_count: usize = best_left_coun_valid.iter().sum();
-            let tr_grad: f32 = best_right_grad_valid.iter().sum();
-            let tr_hess: f32 = best_right_hess_valid.iter().sum();
-            let tr_count: usize = best_right_coun_valid.iter().sum();
-            let tl_w = -tl_grad / (tl_hess + hessian_eps);
-            let tr_w = -tr_grad / (tr_hess + hessian_eps);
-            let tl_gain = -(2.0 * tl_grad * tl_w + (tl_hess + hessian_eps) * tl_w * tl_w);
-            let tr_gain = -(2.0 * tr_grad * tr_w + (tr_hess + hessian_eps) * tr_w * tr_w);
-
             max_gain = Some(best_gain);
             split_info.split_gain = best_gain;
             split_info.split_feature = feature;
             split_info.split_value = best_cut_value;
             split_info.split_bin = best_split_bin;
             split_info.left_node = NodeInfo {
-                grad: tl_grad,
-                gain: tl_gain,
-                cover: tl_hess,
-                counts: tl_count,
-                weight: tl_w,
+                grad: best_tl_grad,
+                gain: best_tl_gain,
+                cover: best_tl_hess,
+                counts: best_tl_count,
+                weight: best_tl_w,
                 bounds: (node.lower_bound, node.upper_bound),
                 weights: best_left_weights,
             };
             split_info.right_node = NodeInfo {
-                grad: tr_grad,
-                gain: tr_gain,
-                cover: tr_hess,
-                counts: tr_count,
-                weight: tr_w,
+                grad: best_tr_grad,
+                gain: best_tr_gain,
+                cover: best_tr_hess,
+                counts: best_tr_count,
+                weight: best_tr_w,
                 bounds: (node.lower_bound, node.upper_bound),
                 weights: best_right_weights,
             };
@@ -2392,10 +2584,13 @@ fn best_feature_split_var_hess(
             split_info.generalization = best_generalization;
         }
     } else {
-        // ── Slow path: constraints, missing values, or missing branches ──
-        for bin in &hist_feat.data[1..] {
+        // ── Slow path: constraints or missing branches ──
+        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
             let b = unsafe { &*bin.get() };
-            if b.counts.iter().map(|&c| c as usize).sum::<usize>() == 0 || b.cut_value.is_nan() {
+            let cut_val = col_cuts[idx];
+            let bin_num = (idx + 1) as u16;
+            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
+            if b_coun_total == 0 || cut_val.is_nan() {
                 continue;
             }
             let left_gradient_train = cuml_gradient_train;
@@ -2405,8 +2600,6 @@ fn best_feature_split_var_hess(
             let left_hessian_valid = cuml_hessian_valid;
             let left_counts_valid = cuml_counts_valid;
 
-            let mut left_objs = [0.0; 5];
-            let mut right_objs = [0.0; 5];
             let mut train_scores = [0.0; 5];
             let mut valid_scores = [0.0; 5];
             let mut n_folds: u8 = 0;
@@ -2416,7 +2609,6 @@ fn best_feature_split_var_hess(
             let generalization;
             let b_grad_total: f32 = b.g_folded.iter().sum();
             let b_hess_total: f32 = b.h_folded.iter().sum();
-            let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
             for j in 0..5 {
                 right_gradient_train[j] = node_grad_train_sum[j] - cuml_gradient_train[j];
                 right_hessian_train[j] = node_hess_train_sum[j] - cuml_hessian_train[j];
@@ -2492,8 +2684,6 @@ fn best_feature_split_var_hess(
                     + 0.5 * left_hessian_valid[j] * left_node.weight * left_node.weight;
                 let right_obj = right_gradient_valid[j] * right_node.weight
                     + 0.5 * right_hessian_valid[j] * right_node.weight * right_node.weight;
-                left_objs[j] = left_obj / left_counts_train[j] as f32;
-                right_objs[j] = right_obj / right_counts_train[j] as f32;
                 valid_scores[j] = (left_obj + right_obj) / (left_counts_valid[j] + right_counts_valid[j]) as f32;
                 train_scores[j] =
                     -0.5 * (left_node.gain + right_node.gain) / (left_counts_train[j] + right_counts_train[j]) as f32;
@@ -2588,8 +2778,8 @@ fn best_feature_split_var_hess(
                 max_gain = Some(split_gain);
                 split_info.split_gain = split_gain;
                 split_info.split_feature = feature;
-                split_info.split_value = b.cut_value;
-                split_info.split_bin = b.num;
+                split_info.split_value = cut_val;
+                split_info.split_bin = bin_num;
                 split_info.left_node = left_node_info;
                 split_info.right_node = right_node_info;
                 split_info.missing_node = missing_info;
@@ -2599,25 +2789,7 @@ fn best_feature_split_var_hess(
     }
 
     if max_gain.is_some() {
-        if all_cats.is_empty() {
-            split_info.left_cats = None;
-        } else {
-            let max_cat = all_cats.iter().max().copied().unwrap_or(0);
-            let needed_bytes = (max_cat >> 3) + 1;
-            if split_info.left_cats.as_ref().is_none_or(|c| c.len() < needed_bytes) {
-                split_info.left_cats = Some(vec![0u8; needed_bytes].into_boxed_slice());
-            }
-            let left_cats_vec = split_info.left_cats.as_mut().unwrap();
-            left_cats_vec.fill(0);
-            for c in all_cats.iter() {
-                if *c == split_info.split_value as usize {
-                    break;
-                }
-                let byte_idx = c >> 3;
-                let bit_idx = c & 7;
-                left_cats_vec[byte_idx] |= (1 << bit_idx) as u8;
-            }
-        }
+        populate_cat_bitsets(split_info, &all_cats);
     }
 }
 
@@ -3063,7 +3235,7 @@ mod tests {
     use crate::utils::weight;
     use crate::utils::{between, gain};
     use rayon::ThreadPoolBuilder;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::error::Error;
     use std::fs;
 
@@ -3149,6 +3321,7 @@ mod tests {
         splitter.best_split(
             &n,
             &col_index,
+            &b.cuts,
             false,
             &hist_tree,
             &pool,
@@ -3277,6 +3450,7 @@ mod tests {
         splitter.best_split(
             &n,
             &col_index,
+            &b.cuts,
             is_const_hess,
             &hist_tree,
             &pool,
@@ -3381,6 +3555,7 @@ mod tests {
         splitter.best_split(
             &n,
             &col_index,
+            &b.cuts,
             is_const_hess,
             &hist_tree,
             &pool,
@@ -3466,6 +3641,7 @@ mod tests {
         splitter.best_split(
             &n,
             &col_index,
+            &b.cuts,
             is_const_hess,
             &hist_tree,
             &pool,
@@ -3567,6 +3743,7 @@ mod tests {
         splitter.best_split(
             &node,
             &col_index,
+            &b.cuts,
             false,
             &hist_tree,
             &pool,
@@ -3594,10 +3771,7 @@ mod tests {
 
         // Test update_average_missing_nodes
         use crate::node::Node;
-        use std::collections::HashMap;
-        let mut nodes = HashMap::new();
-        nodes.insert(
-            0,
+        let nodes = vec![
             Node {
                 num: 0,
                 parent_node: 0,
@@ -3613,9 +3787,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            1,
             Node {
                 num: 1,
                 parent_node: 0,
@@ -3631,9 +3802,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            2,
             Node {
                 num: 2,
                 parent_node: 0,
@@ -3649,9 +3817,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            3,
             Node {
                 num: 3,
                 parent_node: 0,
@@ -3667,21 +3832,22 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
+        ];
 
         let mut tree = Tree {
             nodes,
             stopper: TreeStopper::Generalization,
             depth: 1,
             n_leaves: 3,
+            max_generalization: 0.0,
             leaf_bounds: Vec::new(),
             train_index: Vec::new(),
         };
 
         splitter.clean_up_splits(&mut tree);
         // Average weight = (1.0 * 10.0 + 2.0 * 10.0 + 0 * 5.0) / (10.0 + 10.0 + 0) = 30.0 / 20.0 = 1.5
-        assert_eq!(tree.nodes[&0].weight_value, 1.5);
-        assert_eq!(tree.nodes[&3].weight_value, 1.5);
+        assert_eq!(tree.nodes[0].weight_value, 1.5);
+        assert_eq!(tree.nodes[3].weight_value, 1.5);
 
         // Test best_split with variable Hessian
         let nbins = 10;
@@ -3721,6 +3887,7 @@ mod tests {
         splitter.best_split(
             &node,
             &col_index,
+            &b.cuts,
             false,
             &hist_tree,
             &pool,
@@ -3755,11 +3922,9 @@ mod tests {
             None,
         );
         use crate::node::Node;
-        let mut nodes = HashMap::new();
         // Root (0) -> Left (1), Right (2), Missing (3)
         // Missing (3) -> Left (4), Right (5), Missing (6)
-        nodes.insert(
-            0,
+        let nodes = vec![
             Node {
                 num: 0,
                 parent_node: 0,
@@ -3775,9 +3940,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            1,
             Node {
                 num: 1,
                 parent_node: 0,
@@ -3793,9 +3955,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            2,
             Node {
                 num: 2,
                 parent_node: 0,
@@ -3811,9 +3970,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            3,
             Node {
                 num: 3,
                 parent_node: 0,
@@ -3829,9 +3985,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            4,
             Node {
                 num: 4,
                 parent_node: 3,
@@ -3847,9 +4000,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            5,
             Node {
                 num: 5,
                 parent_node: 3,
@@ -3865,9 +4015,6 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
-        nodes.insert(
-            6,
             Node {
                 num: 6,
                 parent_node: 3,
@@ -3883,20 +4030,21 @@ mod tests {
                 left_cats: None,
                 stats: None,
             },
-        );
+        ];
 
         let mut tree = Tree {
             nodes,
             stopper: TreeStopper::Generalization,
             depth: 2,
             n_leaves: 5,
+            max_generalization: 0.0,
             leaf_bounds: Vec::new(),
             train_index: Vec::new(),
         };
         splitter.clean_up_splits(&mut tree);
         // Node 3 avg weight = (3.0 * 5 + 4.0 * 5 + 0 * 0) / (5 + 5 + 0) = 35 / 10 = 3.5
         // Node 0 avg weight = (1.0 * 10 + 2.0 * 10 + 3.5 * 10) / (10 + 10 + 10) = (10 + 20 + 35) / 30 = 65 / 30 = 2.166...
-        assert!((tree.nodes[&0].weight_value - 2.1666667).abs() < 1e-5);
+        assert!((tree.nodes[0].weight_value - 2.1666667).abs() < 1e-5);
     }
 
     #[test]
@@ -4017,11 +4165,13 @@ mod tests {
                 &mut node,
                 &mut index,
                 &col_index,
+                &cuts,
                 &data,
                 &mut grad,
                 None,
                 &pool,
                 &hist_tree,
+                0,
             );
         };
 
@@ -4165,11 +4315,13 @@ mod tests {
             &mut node,
             &mut index,
             &col_index,
+            &cuts,
             &data,
             &mut grad,
             None,
             &pool,
             &hist_tree,
+            0,
         );
 
         // 3. Interaction Constraints Parallel Path (line 208)
@@ -4189,6 +4341,7 @@ mod tests {
         splitter.best_split(
             &node,
             &many_cols,
+            &long_cuts,
             true,
             &long_hist_tree,
             &pool,
@@ -4205,6 +4358,7 @@ mod tests {
         splitter.best_split(
             &node,
             &col_index,
+            &cuts,
             true,
             &hist_tree,
             &pool,
@@ -4236,6 +4390,7 @@ mod tests {
         splitter.best_split(
             &node,
             &col_index,
+            &cuts,
             false,
             &hist_tree_var,
             &pool,

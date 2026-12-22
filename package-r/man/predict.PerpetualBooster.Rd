@@ -7,7 +7,7 @@
 \method{predict}{PerpetualBooster}(
   object,
   newdata,
-  type = c("class", "prob", "raw", "contribution", "interval"),
+  type = NULL,
   method = "average",
   ...
 )
@@ -17,7 +17,7 @@
 
 \item{newdata}{A matrix or data.frame of new data to predict on.}
 
-\item{type}{Type of prediction: "class", "prob", "raw", "contribution", or "interval".}
+\item{type}{Type of prediction: "class", "prob", "raw", "contribution", or "interval". Defaults to "class" for classification models and "raw" for regression/ranking models.}
 
 \item{method}{Method for prediction contributions. Default "average".}
 

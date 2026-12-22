@@ -82,26 +82,32 @@ impl ObjectiveFunction for AbsoluteLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
-        // Initial value for L1 is the median, but for broad compatibility we construct a weighted median
-        let mut cloned1: Vec<(f64, f64)> = match sample_weight {
-            Some(w) => y.iter().zip(w.iter()).map(|(yi, wi)| (*yi, *wi)).collect(),
-            None => y.iter().map(|yi| (*yi, 1.0)).collect(),
-        };
-
-        cloned1.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-
-        let total_w: f64 = cloned1.iter().map(|(_, w)| w).sum();
-        let half_w = total_w / 2.0;
-
-        let mut cum_w = 0.0;
-        for (yi, wi) in cloned1.iter() {
-            cum_w += wi;
-            if cum_w >= half_w {
-                return *yi;
-            }
+        if y.is_empty() {
+            return 0.0;
         }
-
-        y[0]
+        // Initial value for L1 is the weighted median.
+        if let Some(w) = sample_weight {
+            let mut cloned1: Vec<(f64, f64)> = y.iter().zip(w.iter()).map(|(yi, wi)| (*yi, *wi)).collect();
+            cloned1.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let total_w: f64 = cloned1.iter().map(|(_, wi)| wi).sum();
+            if total_w <= 0.0 {
+                return cloned1[cloned1.len() / 2].0;
+            }
+            let half_w = total_w / 2.0;
+            let mut cum_w = 0.0;
+            for &(yi, wi) in &cloned1 {
+                cum_w += wi;
+                if cum_w >= half_w {
+                    return yi;
+                }
+            }
+            cloned1.last().unwrap().0
+        } else {
+            let mut vals = y.to_vec();
+            let k = vals.len().div_ceil(2) - 1;
+            let (_, &mut val, _) = vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+            val
+        }
     }
 
     fn default_metric(&self) -> Metric {

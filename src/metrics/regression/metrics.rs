@@ -31,6 +31,10 @@ impl EvaluationMetric for RootMeanSquaredErrorMetric {
 }
 
 pub fn quantile_loss(y: &[f64], yhat: &[f64], sample_weight: &[f64], alpha: Option<f32>) -> f64 {
+    if y.is_empty() {
+        return f64::NAN;
+    }
+    let q = alpha.unwrap_or(0.5) as f64;
     let mut w_sum = 0.;
     let res = y
         .iter()
@@ -38,16 +42,19 @@ pub fn quantile_loss(y: &[f64], yhat: &[f64], sample_weight: &[f64], alpha: Opti
         .zip(sample_weight)
         .map(|((y_, yhat_), w_)| {
             w_sum += *w_;
-            let _alpha = alpha.unwrap() as f64;
             let s = *y_ - *yhat_;
-            let l = if s >= 0.0 { _alpha * s } else { (_alpha - 1.0) * s };
+            let l = if s >= 0.0 { q * s } else { (q - 1.0) * s };
             l * *w_
         })
         .sum::<f64>();
-    res / w_sum
+    if w_sum <= 0.0 { f64::NAN } else { res / w_sum }
 }
 
 pub fn root_mean_squared_log_error(y: &[f64], yhat: &[f64], sample_weight: &[f64]) -> f64 {
+    if y.is_empty() {
+        return f64::NAN;
+    }
+    let min_val = -1.0 + 1e-6;
     let mut w_sum = 0.;
     let res = y
         .iter()
@@ -55,13 +62,16 @@ pub fn root_mean_squared_log_error(y: &[f64], yhat: &[f64], sample_weight: &[f64
         .zip(sample_weight)
         .map(|((y_, yhat_), w_)| {
             w_sum += *w_;
-            (y_.ln_1p() - yhat_.ln_1p()).powi(2) * *w_
+            (y_.max(min_val).ln_1p() - yhat_.max(min_val).ln_1p()).powi(2) * *w_
         })
         .sum::<f64>();
-    (res / w_sum).sqrt()
+    if w_sum <= 0.0 { f64::NAN } else { (res / w_sum).sqrt() }
 }
 
 pub fn root_mean_squared_error(y: &[f64], yhat: &[f64], sample_weight: &[f64]) -> f64 {
+    if y.is_empty() {
+        return f64::NAN;
+    }
     let mut w_sum = 0.;
     let res = y
         .iter()
@@ -72,7 +82,7 @@ pub fn root_mean_squared_error(y: &[f64], yhat: &[f64], sample_weight: &[f64]) -
             (y_ - yhat_).powi(2) * *w_
         })
         .sum::<f64>();
-    (res / w_sum).sqrt()
+    if w_sum <= 0.0 { f64::NAN } else { (res / w_sum).sqrt() }
 }
 
 #[cfg(test)]

@@ -77,18 +77,23 @@ impl GroupStats {
     }
 }
 
+#[inline]
+fn stable_bce(y: f64, yhat: f64) -> f64 {
+    yhat.max(0.0) - y * yhat + (-yhat.abs()).exp().ln_1p()
+}
+
 impl ObjectiveFunction for FairnessObjective {
-    fn loss(&self, y: &[f64], yhat: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
+    fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
         let n = y.len();
+        if n == 0 {
+            return Vec::new();
+        }
         let probs: Vec<f64> = yhat.iter().map(|yh| 1.0 / (1.0 + (-yh).exp())).collect();
         let mut loss = Vec::with_capacity(n);
 
-        // Standard LogLoss
         for i in 0..n {
-            let y_i = y[i];
-            let p = probs[i];
-            let score = -(y_i * p.max(1e-15).ln() + (1.0 - y_i) * (1.0 - p).max(1e-15).ln());
-            loss.push(score as f32);
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+            loss.push((stable_bce(y[i], yhat[i]) * sw) as f32);
         }
 
         let n_f64 = n as f64;
@@ -107,12 +112,7 @@ impl ObjectiveFunction for FairnessObjective {
                     }
                 }
                 let diff = s1.mean() - s0.mean();
-                let penalty = (self.lambda as f64) * diff * diff * n_f64;
-
-                // We evenly distribute the squared diff penalty amongst the batch
-                // essentially returning sum(logloss) + lambda * diff^2 * N when globally reduced.
-                // In Perpetual, the loss output vector is summed. So each element is + penalty/N
-                let p_per_n = (penalty / n_f64) as f32;
+                let p_per_n = ((self.lambda as f64) * diff * diff) as f32;
                 for l in loss.iter_mut() {
                     *l += p_per_n;
                 }
@@ -167,22 +167,42 @@ impl ObjectiveFunction for FairnessObjective {
         &self,
         y: &[f64],
         yhat: &[f64],
-        _sample_weight: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
         _group: Option<&[u64]>,
     ) -> (Vec<f32>, Option<Vec<f32>>) {
         let n = y.len();
-        let mut grad = Vec::with_capacity(n);
-        let mut hess = Vec::with_capacity(n);
+        let mut grad = vec![0.0; n];
+        let mut hess = Some(vec![0.0; n]);
+        let mut loss = vec![0.0; n];
+        self.gradient_and_loss_into(y, yhat, sample_weight, None, &mut grad, &mut hess, &mut loss);
+        (grad, hess)
+    }
 
-        // Compute predicted probabilities.
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let n = y.len();
+        let h_buf = hess.get_or_insert_with(|| vec![0.0; n]);
+        if h_buf.len() != n {
+            h_buf.resize(n, 0.0);
+        }
+        if n == 0 {
+            return;
+        }
+
         let probs: Vec<f64> = yhat.iter().map(|yh| 1.0 / (1.0 + (-yh).exp())).collect();
-
-        // Scale fairness gradient by N to match LogLoss scale (sum over N).
         let n_f64 = n as f64;
+        let lam = self.lambda as f64;
 
         match &self.fairness_type {
             FairnessType::DemographicParity => {
-                // Compute mean predicted probability per sensitive group.
                 let mut s1 = GroupStats::default();
                 let mut s0 = GroupStats::default();
                 for (i, &p) in probs.iter().enumerate() {
@@ -195,27 +215,30 @@ impl ObjectiveFunction for FairnessObjective {
                     }
                 }
                 let diff = s1.mean() - s0.mean();
+                let p_per_n = (lam * diff * diff) as f32;
+                let cnt1 = s1.safe_count();
+                let cnt0 = s0.safe_count();
 
                 for i in 0..n {
+                    let sw = sample_weight.map_or(1.0, |w| w[i]);
                     let p = probs[i];
-                    let dp = p * (1.0 - p); // dsigma/dscore
-                    let mut g = p - y[i]; // standard LogLoss gradient
-
-                    // d(diff^2)/dscore_i
-                    let fairness_grad = if self.sensitive_attr[i] == 1 {
-                        2.0 * (self.lambda as f64) * diff * (1.0 / s1.safe_count()) * dp * n_f64
+                    let dp = p * (1.0 - p);
+                    let mut g = (p - y[i]) * sw;
+                    let (sign, cnt) = if self.sensitive_attr[i] == 1 {
+                        (1.0, cnt1)
                     } else {
-                        2.0 * (self.lambda as f64) * diff * (-1.0 / s0.safe_count()) * dp * n_f64
+                        (-1.0, cnt0)
                     };
-                    g += fairness_grad;
+                    let d_diff = sign * dp / cnt;
+                    g += 2.0 * lam * diff * d_diff * n_f64;
+                    let h = (dp * sw + 2.0 * lam * n_f64 * d_diff * d_diff).max(1e-16);
 
-                    grad.push(g as f32);
-                    hess.push(dp as f32);
+                    grad[i] = g as f32;
+                    h_buf[i] = h as f32;
+                    loss[i] = (stable_bce(y[i], yhat[i]) * sw) as f32 + p_per_n;
                 }
             }
             FairnessType::EqualizedOdds => {
-                // Compute conditional mean per (sensitive group, true label) cell.
-                // Cells: (S=0,Y=0), (S=0,Y=1), (S=1,Y=0), (S=1,Y=1)
                 let mut s0_y0 = GroupStats::default();
                 let mut s0_y1 = GroupStats::default();
                 let mut s1_y0 = GroupStats::default();
@@ -248,11 +271,13 @@ impl ObjectiveFunction for FairnessObjective {
 
                 let diff_y0 = s1_y0.mean() - s0_y0.mean();
                 let diff_y1 = s1_y1.mean() - s0_y1.mean();
+                let p_per_n = (lam * (diff_y0 * diff_y0 + diff_y1 * diff_y1)) as f32;
 
                 for i in 0..n {
+                    let sw = sample_weight.map_or(1.0, |w| w[i]);
                     let p = probs[i];
                     let dp = p * (1.0 - p);
-                    let mut g = p - y[i]; // standard LogLoss gradient
+                    let mut g = (p - y[i]) * sw;
 
                     let label = if y[i] >= 0.5 { 1 } else { 0 };
                     let (diff, cnt_s1, cnt_s0) = if label == 1 {
@@ -260,31 +285,53 @@ impl ObjectiveFunction for FairnessObjective {
                     } else {
                         (diff_y0, s1_y0.safe_count(), s0_y0.safe_count())
                     };
-
-                    let fairness_grad = if self.sensitive_attr[i] == 1 {
-                        2.0 * (self.lambda as f64) * diff * (1.0 / cnt_s1) * dp * n_f64
+                    let (sign, cnt) = if self.sensitive_attr[i] == 1 {
+                        (1.0, cnt_s1)
                     } else {
-                        2.0 * (self.lambda as f64) * diff * (-1.0 / cnt_s0) * dp * n_f64
+                        (-1.0, cnt_s0)
                     };
-                    g += fairness_grad;
+                    let d_diff = sign * dp / cnt;
+                    g += 2.0 * lam * diff * d_diff * n_f64;
+                    let h = (dp * sw + 2.0 * lam * n_f64 * d_diff * d_diff).max(1e-16);
 
-                    grad.push(g as f32);
-                    hess.push(dp as f32);
+                    grad[i] = g as f32;
+                    h_buf[i] = h as f32;
+                    loss[i] = (stable_bce(y[i], yhat[i]) * sw) as f32 + p_per_n;
                 }
             }
         }
-
-        (grad, Some(hess))
     }
 
-    fn initial_value(&self, y: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
-        let mean = y.iter().sum::<f64>() / y.len() as f64;
-        let p = mean.clamp(1e-15, 1.0 - 1e-15);
-        (p / (1.0 - p)).ln()
+    fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
+        let (ytot, ntot) = match sample_weight {
+            Some(sw) => {
+                let mut ytot = 0.0;
+                let mut ntot = 0.0;
+                for i in 0..y.len() {
+                    ytot += sw[i] * y[i];
+                    ntot += sw[i];
+                }
+                (ytot, ntot)
+            }
+            None => (y.iter().sum::<f64>(), y.len() as f64),
+        };
+        if ntot <= 0.0 {
+            return 0.0;
+        }
+        let eps = 1e-7 * ntot;
+        let y_clamped = ytot.clamp(eps, ntot - eps);
+        (y_clamped / (ntot - y_clamped)).ln()
     }
 
     fn default_metric(&self) -> Metric {
         Metric::LogLoss
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 #[cfg(test)]

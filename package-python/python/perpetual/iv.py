@@ -205,13 +205,19 @@ class IVBooster:
         self.cat_mapping = cat_mapping_x
 
         # Z conversion (features)
-        _, flat_z, rows_z, cols_z, _, cat_mapping_z = convert_input_frame(
+        _, flat_z, rows_z, cols_z, cat_features_z, cat_mapping_z = convert_input_frame(
             Z, "auto", self.max_cat
         )
         self.cat_mapping_z = cat_mapping_z
 
         if rows_x != rows_z:
             raise ValueError("X and Z must have the same number of rows.")
+
+        # Combine Stage-1 categorical indices: X columns keep `0..cols_x`,
+        # Z columns are offset by `cols_x` (Rust IVBooster automatically filters `< cols_x` for Stage 2).
+        combined_cats = set(cat_features_x or ())
+        if cat_features_z:
+            combined_cats.update(c + cols_x for c in cat_features_z)
 
         crate_mc, crate_tmf = self._resolve_feature_indices(features_x)
         self.booster = CrateIVBooster(
@@ -232,7 +238,7 @@ class IVBooster:
             log_iterations=self.log_iterations,
             seed=self.seed,
             reset=self.reset,
-            categorical_features=cat_features_x,
+            categorical_features=combined_cats or None,
             timeout=self.timeout,
             iteration_limit=self.iteration_limit,
             memory_limit=self.memory_limit,
@@ -281,20 +287,37 @@ class IVBooster:
 
     def to_json(self) -> str:
         """Serialize model to JSON string."""
-        return self.booster.json_dump()
+        import json
+
+        data = json.loads(self.booster.json_dump())
+        data["_py_metadata"] = {
+            "feature_names_in_": getattr(self, "feature_names_in_", None),
+            "n_features_": getattr(self, "n_features_", 0),
+            "cat_mapping": {
+                k: list(v) for k, v in getattr(self, "cat_mapping", {}).items()
+            },
+            "cat_mapping_z": {
+                k: list(v) for k, v in getattr(self, "cat_mapping_z", {}).items()
+            },
+        }
+        return json.dumps(data)
 
     @classmethod
     def from_json(cls, json_str: str) -> "IVBooster":
         """Deserialize model from JSON string."""
+        import json
+
         obj = cls.__new__(cls)
         obj.booster = CrateIVBooster.from_json(json_str)
         params = obj.booster.get_params()
+        raw = json.loads(json_str)
+        meta = raw.get("_py_metadata", {})
         obj.treatment_objective = params["treatment_objective"]
         obj.outcome_objective = params["outcome_objective"]
         obj.stage1_budget = params["stage1_budget"]
         obj.stage2_budget = params["stage2_budget"]
-        obj.feature_names_in_ = None
-        obj.n_features_ = 0
-        obj.cat_mapping = {}
-        obj.cat_mapping_z = {}
+        obj.feature_names_in_ = meta.get("feature_names_in_")
+        obj.n_features_ = meta.get("n_features_", 0)
+        obj.cat_mapping = meta.get("cat_mapping", {})
+        obj.cat_mapping_z = meta.get("cat_mapping_z", {})
         return obj

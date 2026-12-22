@@ -63,6 +63,7 @@ fn compute_gain(relevance: f64, scheme: &GainScheme) -> f64 {
     }
 }
 
+#[cfg(test)]
 fn compute_group_dcg(relevance_scores: &[f64], k: Option<u64>, weights: &[f64], scheme: &GainScheme) -> f64 {
     let limit = k
         .map(|k| k as usize)
@@ -82,6 +83,84 @@ fn compute_group_dcg(relevance_scores: &[f64], k: Option<u64>, weights: &[f64], 
         .sum()
 }
 
+pub fn ndcg_burges_full(y: &[f64], yhat: &[f64], sample_weight: &[f64], group: &[u64], _alpha: Option<f32>) -> f64 {
+    ndcg_at_k_metric(y, yhat, sample_weight, group, None, &GainScheme::Burges)
+}
+
+pub fn ndcg_jarvelin_full(y: &[f64], yhat: &[f64], sample_weight: &[f64], group: &[u64], _alpha: Option<f32>) -> f64 {
+    ndcg_at_k_metric(y, yhat, sample_weight, group, None, &GainScheme::Jarvelin)
+}
+
+pub fn ndcg_burges_at<const K: u64>(
+    y: &[f64],
+    yhat: &[f64],
+    sample_weight: &[f64],
+    group: &[u64],
+    _alpha: Option<f32>,
+) -> f64 {
+    ndcg_at_k_metric(y, yhat, sample_weight, group, Some(K), &GainScheme::Burges)
+}
+
+pub fn ndcg_jarvelin_at<const K: u64>(
+    y: &[f64],
+    yhat: &[f64],
+    sample_weight: &[f64],
+    group: &[u64],
+    _alpha: Option<f32>,
+) -> f64 {
+    ndcg_at_k_metric(y, yhat, sample_weight, group, Some(K), &GainScheme::Jarvelin)
+}
+
+fn compute_group_ndcg_with_buf(
+    y_group: &[f64],
+    yhat_group: &[f64],
+    weights_group: &[f64],
+    k: Option<u64>,
+    scheme: &GainScheme,
+    items: &mut Vec<(f64, f64)>,
+) -> f64 {
+    if y_group.is_empty() {
+        return 0.0;
+    }
+
+    let limit = k.map(|k| k as usize).unwrap_or(y_group.len()).min(y_group.len());
+    if limit == 0 {
+        return 0.0;
+    }
+
+    // Store (weighted_gain, prediction) directly so ideal ranking maximizes weighted gain
+    // and guarantees DCG <= IDCG (0 <= NDCG <= 1) even under heterogeneous sample weights.
+    items.clear();
+    items.extend(
+        y_group
+            .iter()
+            .zip(yhat_group)
+            .zip(weights_group)
+            .map(|((&y, &yhat), &weight)| (compute_gain(y, scheme) * weight, yhat)),
+    );
+
+    // Sort by predictions (descending); break ties by lower gain (conservative tie handling)
+    items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let dcg: f64 = items
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(rank, &(w_gain, _))| w_gain * compute_discount(rank))
+        .sum();
+
+    // Sort by weighted gain (descending) for exact IDCG
+    items.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let idcg: f64 = items
+        .iter()
+        .take(limit)
+        .enumerate()
+        .map(|(rank, &(w_gain, _))| w_gain * compute_discount(rank))
+        .sum();
+
+    if idcg > 0.0 { dcg / idcg } else { 0.0 }
+}
+
+#[cfg(test)]
 fn compute_group_ndcg(
     y_group: &[f64],
     yhat_group: &[f64],
@@ -89,38 +168,8 @@ fn compute_group_ndcg(
     k: Option<u64>,
     scheme: &GainScheme,
 ) -> f64 {
-    if y_group.is_empty() {
-        return 0.0;
-    }
-
-    // Create (relevance, prediction, weight) tuples with original indices
-    let mut items: Vec<(f64, f64, f64, usize)> = y_group
-        .iter()
-        .zip(yhat_group)
-        .zip(weights_group)
-        .enumerate()
-        .map(|(idx, ((&y, &yhat), &weight))| (y, yhat, weight, idx))
-        .collect();
-
-    // Sort by predictions (descending) to get predicted ranking
-    items.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-    // Extract relevance scores and weights in predicted order
-    let predicted_relevance: Vec<f64> = items.iter().map(|(y, _, _, _)| *y).collect();
-    let predicted_weights: Vec<f64> = items.iter().map(|(_, _, weight, _)| *weight).collect();
-
-    // Compute DCG for predicted ranking
-    let dcg = compute_group_dcg(&predicted_relevance, k, &predicted_weights, scheme);
-
-    // Compute IDCG (Ideal DCG) by sorting by true relevance
-    items.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let ideal_relevance: Vec<f64> = items.iter().map(|(y, _, _, _)| *y).collect();
-    let ideal_weights: Vec<f64> = items.iter().map(|(_, _, weight, _)| *weight).collect();
-
-    let idcg = compute_group_dcg(&ideal_relevance, k, &ideal_weights, scheme);
-
-    // Return NDCG
-    if idcg > 0.0 { dcg / idcg } else { 0.0 }
+    let mut buf = Vec::with_capacity(y_group.len());
+    compute_group_ndcg_with_buf(y_group, yhat_group, weights_group, k, scheme, &mut buf)
 }
 
 pub fn ndcg_at_k_metric(
@@ -135,6 +184,8 @@ pub fn ndcg_at_k_metric(
         return 0.0;
     }
 
+    let max_group = group.iter().copied().max().unwrap_or(0) as usize;
+    let mut items_buf: Vec<(f64, f64)> = Vec::with_capacity(max_group);
     let mut start = 0;
     let mut total_ndcg = 0.0;
     let mut total_weight = 0.0;
@@ -150,10 +201,8 @@ pub fn ndcg_at_k_metric(
         let yhat_group = &yhat[start..end];
         let weights_group = &sample_weight[start..end];
 
-        let group_ndcg = compute_group_ndcg(y_group, yhat_group, weights_group, k, scheme);
+        let group_ndcg = compute_group_ndcg_with_buf(y_group, yhat_group, weights_group, k, scheme, &mut items_buf);
 
-        // Weight each group's NDCG by the sum of its sample weights
-        // TODO: is the the desired behaviour?
         let group_weight: f64 = weights_group.iter().sum();
         total_ndcg += group_ndcg * group_weight;
         total_weight += group_weight;
@@ -164,7 +213,6 @@ pub fn ndcg_at_k_metric(
     if total_weight > 0.0 {
         total_ndcg / total_weight
     } else {
-        // TODO: I dont know what would be logical/optimal here
         0.0
     }
 }

@@ -50,6 +50,8 @@ impl PerpetualBooster {
     ///
     /// * `data_cal` - A tuple of (features, targets, alphas).
     pub fn calibrate_min_max(&mut self, data_cal: (&Matrix<f64>, &[f64], &[f64])) -> Result<(), PerpetualError> {
+        self.cal_models.clear();
+        self.cal_params.clear();
         let (x_cal, y_cal, alpha_vec) = data_cal;
         let fold_weights = self.predict_fold_weights(x_cal, true);
 
@@ -89,6 +91,8 @@ impl PerpetualBooster {
         &mut self,
         data_cal: (&ColumnarMatrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
+        self.cal_models.clear();
+        self.cal_params.clear();
         let (x_cal, y_cal, alpha_vec) = data_cal;
         let fold_weights = self.predict_fold_weights_columnar(x_cal, true);
         let mut p_rels = Vec::with_capacity(y_cal.len());
@@ -126,6 +130,8 @@ impl PerpetualBooster {
     /// Similar to MinMax, but uses a more robust estimation of the prediction
     /// spread across folds using interpolation.
     pub fn calibrate_grp(&mut self, data_cal: (&Matrix<f64>, &[f64], &[f64])) -> Result<(), PerpetualError> {
+        self.cal_models.clear();
+        self.cal_params.clear();
         let (x_cal, y_cal, alpha_vec) = data_cal;
         let fold_weights = self.predict_fold_weights(x_cal, true);
 
@@ -202,6 +208,8 @@ impl PerpetualBooster {
         &mut self,
         data_cal: (&ColumnarMatrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
+        self.cal_models.clear();
+        self.cal_params.clear();
         let (x_cal, y_cal, alpha_vec) = data_cal;
         let fold_weights = self.predict_fold_weights_columnar(x_cal, true);
         let mut positions = Vec::with_capacity(y_cal.len());
@@ -259,12 +267,15 @@ impl PerpetualBooster {
         &mut self,
         data_cal: (&Matrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
+        self.cal_models.clear();
+        self.cal_params.clear();
         let (x_cal, y_cal, alpha_vec) = data_cal;
         let n_samples = x_cal.rows;
-        let preds = self.predict(x_cal, true);
+        let par = self.should_parallelize(true);
+        let preds = self.predict(x_cal, par);
         let mut uncertainties = vec![0.0; n_samples];
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights(x_cal, true, &self.cfg.missing);
+        for tree in self.get_prediction_trees() {
+            let tree_weights = tree.predict_weights(x_cal, par, &self.cfg.missing);
             for (i, row) in tree_weights.iter().enumerate() {
                 let mean = row.iter().sum::<f32>() / 5.0;
                 let var = row.iter().map(|&w| (w - mean).powi(2)).sum::<f32>() / 5.0;
@@ -306,12 +317,15 @@ impl PerpetualBooster {
         &mut self,
         data_cal: (&ColumnarMatrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
+        self.cal_models.clear();
+        self.cal_params.clear();
         let (x_cal, y_cal, alpha_vec) = data_cal;
         let n_samples = y_cal.len();
-        let preds = self.predict_columnar(x_cal, true);
+        let par = self.should_parallelize(true);
+        let preds = self.predict_columnar(x_cal, par);
         let mut uncertainties = vec![0.0; n_samples];
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights_columnar(x_cal, true, &self.cfg.missing);
+        for tree in self.get_prediction_trees() {
+            let tree_weights = tree.predict_weights_columnar(x_cal, par, &self.cfg.missing);
             for (i, row) in tree_weights.iter().enumerate() {
                 let mean = row.iter().sum::<f32>() / 5.0;
                 let var = row.iter().map(|&w| (w - mean).powi(2)).sum::<f32>() / 5.0;
@@ -437,10 +451,11 @@ impl PerpetualBooster {
         parallel: bool,
     ) -> HashMap<String, Vec<Vec<f64>>> {
         let mut intervals = HashMap::new();
-        let preds = self.predict(data, parallel);
+        let par = self.should_parallelize(parallel);
+        let preds = self.predict(data, par);
         let mut uncertainties = vec![0.0; data.rows];
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights(data, parallel, &self.cfg.missing);
+        for tree in self.get_prediction_trees() {
+            let tree_weights = tree.predict_weights(data, par, &self.cfg.missing);
             for (i, row) in tree_weights.iter().enumerate() {
                 let mean = row.iter().sum::<f32>() / 5.0;
                 let var = row.iter().map(|&w| (w - mean).powi(2)).sum::<f32>() / 5.0;
@@ -466,11 +481,12 @@ impl PerpetualBooster {
         parallel: bool,
     ) -> HashMap<String, Vec<Vec<f64>>> {
         let mut intervals = HashMap::new();
-        let preds = self.predict_columnar(data, parallel);
+        let par = self.should_parallelize(parallel);
+        let preds = self.predict_columnar(data, par);
         let n_samples = data.index.len();
         let mut uncertainties = vec![0.0; n_samples];
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights_columnar(data, parallel, &self.cfg.missing);
+        for tree in self.get_prediction_trees() {
+            let tree_weights = tree.predict_weights_columnar(data, par, &self.cfg.missing);
             for (i, row) in tree_weights.iter().enumerate() {
                 let mean = row.iter().sum::<f32>() / 5.0;
                 let var = row.iter().map(|&w| (w - mean).powi(2)).sum::<f32>() / 5.0;

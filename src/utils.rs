@@ -351,6 +351,38 @@ where
     p
 }
 
+/// Fast unweighted percentiles from an already-sorted non-empty slice `sorted_v`.
+pub fn percentiles_from_sorted(sorted_v: &[f64], percentiles: &[f64]) -> Vec<f64> {
+    if sorted_v.is_empty() {
+        return vec![0.0; percentiles.len()];
+    }
+    let n = sorted_v.len() as f64;
+    let mut p = Vec::with_capacity(percentiles.len());
+    for &pct in percentiles {
+        if pct <= 0.0 {
+            p.push(sorted_v[0]);
+        } else if pct >= 1.0 {
+            p.push(*sorted_v.last().unwrap());
+        } else {
+            // Smallest index k (0-based) such that (k + 1) / n >= pct
+            let target = (pct * n).ceil();
+            let mut k = (target as usize).saturating_sub(1);
+            if k >= sorted_v.len() {
+                k = sorted_v.len() - 1;
+            }
+            // Refine in case of float rounding around exact integer boundary
+            while k > 0 && k as f64 / n >= pct {
+                k -= 1;
+            }
+            while k + 1 < sorted_v.len() && (k + 1) as f64 / n < pct {
+                k += 1;
+            }
+            p.push(sorted_v[k]);
+        }
+    }
+    p
+}
+
 /// Compute the weighted median of `y`.
 ///
 /// When `sample_weight` is `None` every element has unit weight.
@@ -602,6 +634,7 @@ pub fn pivot_on_split_exclude_missing(
                 if missing > low {
                     low = missing;
                 }
+                continue;
             }
             match exclude_missing_compare(&split_value, h, left_cats) {
                 Ordering::Less | Ordering::Equal => high -= 1,
@@ -667,6 +700,7 @@ pub fn pivot_on_split_exclude_missing_const_hess(
                 if missing > low {
                     low = missing;
                 }
+                continue;
             }
             match exclude_missing_compare(&split_value, h, left_cats) {
                 Ordering::Less | Ordering::Equal => high -= 1,

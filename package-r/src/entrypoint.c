@@ -3,8 +3,8 @@
 #include <R_ext/Rdynload.h>
 
 // Declare the Rust functions
-extern SEXP PerpetualBooster_new(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
-extern SEXP PerpetualBooster_fit(SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP PerpetualBooster_new(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
+extern SEXP PerpetualBooster_fit(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP PerpetualBooster_predict(SEXP, SEXP, SEXP, SEXP);
 extern SEXP PerpetualBooster_predict_proba(SEXP, SEXP, SEXP, SEXP);
 extern SEXP PerpetualBooster_save_booster(SEXP, SEXP);
@@ -21,8 +21,8 @@ extern SEXP PerpetualBooster_get_objective(SEXP);
 extern SEXP test_binding();
 
 static const R_CallMethodDef CallEntries[] = {
-    {"PerpetualBooster_new", (DL_FUNC) &PerpetualBooster_new, 18},
-    {"PerpetualBooster_fit", (DL_FUNC) &PerpetualBooster_fit, 5},
+    {"PerpetualBooster_new", (DL_FUNC) &PerpetualBooster_new, 19},
+    {"PerpetualBooster_fit", (DL_FUNC) &PerpetualBooster_fit, 6},
     {"PerpetualBooster_predict", (DL_FUNC) &PerpetualBooster_predict, 4},
     {"PerpetualBooster_predict_proba", (DL_FUNC) &PerpetualBooster_predict_proba, 4},
     {"PerpetualBooster_save_booster", (DL_FUNC) &PerpetualBooster_save_booster, 2},

@@ -4,14 +4,49 @@
 
 use crate::MultiOutputBooster;
 
-use crate::booster::config::{CalibrationMethod, ContributionsMethod};
+use crate::booster::config::ContributionsMethod;
+use crate::booster::core::build_thread_pool;
 use crate::data::ColumnarMatrix;
 use crate::objective::Objective;
 use crate::{Matrix, PerpetualBooster, shapley::predict_contributions_row_shapley, tree::core::Tree, utils::odds};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+/// Number of rows processed per L1-resident tile during ensemble prediction.
+const PREDICT_TILE_ROWS: usize = 128;
+
+/// Mix `(seed, tree_idx, sample_idx)` via SplitMix64 to eliminate linear collisions.
+#[inline(always)]
+fn mix_dist_seed(seed: u64, tree_idx: u64, sample_idx: u64) -> u64 {
+    let mut z = seed
+        .wrapping_add(tree_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(sample_idx.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 impl PerpetualBooster {
+    /// Execute `op` in parallel respecting `self.cfg.num_threads`.
+    /// Returns `false` via `use_par` when `!parallel || self.cfg.num_threads == Some(1)` so
+    /// single-threaded boosters never spawn Rayon's global thread pool.
+    #[inline]
+    pub(crate) fn should_parallelize(&self, parallel: bool) -> bool {
+        parallel && self.cfg.num_threads != Some(1)
+    }
+
+    #[inline]
+    fn install_parallel<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        if let Some(n) = self.cfg.num_threads
+            && n > 1
+            && rayon::current_thread_index().is_none()
+            && let Ok(pool) = build_thread_pool(Some(n))
+        {
+            return pool.install(f);
+        }
+        f()
+    }
+
     /// Generate predictions for the given data.
     ///
     /// # Arguments
@@ -25,17 +60,33 @@ impl PerpetualBooster {
     /// * For regression/ranking: The raw predicted score.
     /// * For classification: The log-odds (logit). Apply sigmoid to get probabilities.
     pub fn predict(&self, data: &Matrix<f64>, parallel: bool) -> Vec<f64> {
-        let mut init_preds = vec![self.base_score; data.rows];
+        let mut preds = vec![self.base_score; data.rows];
         let trees = self.get_prediction_trees();
-        trees.iter().for_each(|tree| {
-            for (p_, val) in init_preds
-                .iter_mut()
-                .zip(tree.predict(data, parallel, &self.cfg.missing))
-            {
-                *p_ += val;
+        if trees.is_empty() || data.rows == 0 {
+            return preds;
+        }
+        let missing = &self.cfg.missing;
+        if self.should_parallelize(parallel) && data.rows > PREDICT_TILE_ROWS {
+            self.install_parallel(|| {
+                preds
+                    .par_chunks_mut(PREDICT_TILE_ROWS)
+                    .enumerate()
+                    .for_each(|(tile_idx, tile_preds)| {
+                        let row_start = tile_idx * PREDICT_TILE_ROWS;
+                        for tree in trees {
+                            tree.predict_tile_add(data, row_start, tile_preds, missing);
+                        }
+                    });
+            });
+        } else {
+            for (tile_idx, tile_preds) in preds.chunks_mut(PREDICT_TILE_ROWS).enumerate() {
+                let row_start = tile_idx * PREDICT_TILE_ROWS;
+                for tree in trees {
+                    tree.predict_tile_add(data, row_start, tile_preds, missing);
+                }
             }
-        });
-        init_preds
+        }
+        preds
     }
 
     /// Generate predictions for columnar data (Zero-Copy).
@@ -45,16 +96,33 @@ impl PerpetualBooster {
     /// * `data` - The columnar feature matrix.
     /// * `parallel` - If `true`, predictions are computed in parallel.
     pub fn predict_columnar(&self, data: &ColumnarMatrix<f64>, parallel: bool) -> Vec<f64> {
-        let mut init_preds = vec![self.base_score; data.rows];
-        self.get_prediction_trees().iter().for_each(|tree| {
-            for (p_, val) in init_preds
-                .iter_mut()
-                .zip(tree.predict_columnar(data, parallel, &self.cfg.missing))
-            {
-                *p_ += val;
+        let mut preds = vec![self.base_score; data.rows];
+        let trees = self.get_prediction_trees();
+        if trees.is_empty() || data.rows == 0 {
+            return preds;
+        }
+        let missing = &self.cfg.missing;
+        if self.should_parallelize(parallel) && data.rows > PREDICT_TILE_ROWS {
+            self.install_parallel(|| {
+                preds
+                    .par_chunks_mut(PREDICT_TILE_ROWS)
+                    .enumerate()
+                    .for_each(|(tile_idx, tile_preds)| {
+                        let row_start = tile_idx * PREDICT_TILE_ROWS;
+                        for tree in trees {
+                            tree.predict_tile_add_columnar(data, row_start, tile_preds, missing);
+                        }
+                    });
+            });
+        } else {
+            for (tile_idx, tile_preds) in preds.chunks_mut(PREDICT_TILE_ROWS).enumerate() {
+                let row_start = tile_idx * PREDICT_TILE_ROWS;
+                for tree in trees {
+                    tree.predict_tile_add_columnar(data, row_start, tile_preds, missing);
+                }
             }
-        });
-        init_preds
+        }
+        preds
     }
 
     /// Generate class probabilities (sigmoid of log-odds) for the given data.
@@ -65,18 +133,14 @@ impl PerpetualBooster {
     /// * `parallel` - Predict in parallel.
     pub fn predict_proba(&self, data: &Matrix<f64>, parallel: bool, calibrated: bool) -> Vec<f64> {
         let preds = self.predict(data, parallel);
-        let mut proba: Vec<f64> = if parallel {
-            preds.par_iter().map(|p| 1.0 / (1.0 + (-p).exp())).collect()
+        let mut proba: Vec<f64> = if self.should_parallelize(parallel) && preds.len() > PREDICT_TILE_ROWS {
+            self.install_parallel(|| preds.par_iter().map(|p| 1.0 / (1.0 + (-p).exp())).collect())
         } else {
             preds.iter().map(|p| 1.0 / (1.0 + (-p).exp())).collect()
         };
 
         if let Some(calibrator) = self.isotonic_calibrator.as_ref().filter(|_| calibrated) {
-            let scores = match self.cfg.calibration_method {
-                CalibrationMethod::Conformal => proba.clone(),
-                _ => self.get_calibration_scores(data, parallel),
-            };
-            proba = calibrator.transform(&scores);
+            proba = calibrator.transform(&proba);
         }
         proba
     }
@@ -87,18 +151,14 @@ impl PerpetualBooster {
     /// * `parallel` - Predict in parallel.
     pub fn predict_proba_columnar(&self, data: &ColumnarMatrix<f64>, parallel: bool, calibrated: bool) -> Vec<f64> {
         let preds = self.predict_columnar(data, parallel);
-        let mut proba: Vec<f64> = if parallel {
-            preds.par_iter().map(|p| 1.0 / (1.0 + (-p).exp())).collect()
+        let mut proba: Vec<f64> = if self.should_parallelize(parallel) && preds.len() > PREDICT_TILE_ROWS {
+            self.install_parallel(|| preds.par_iter().map(|p| 1.0 / (1.0 + (-p).exp())).collect())
         } else {
             preds.iter().map(|p| 1.0 / (1.0 + (-p).exp())).collect()
         };
 
         if let Some(calibrator) = self.isotonic_calibrator.as_ref().filter(|_| calibrated) {
-            let scores = match self.cfg.calibration_method {
-                CalibrationMethod::Conformal => proba.clone(),
-                _ => self.get_calibration_scores_columnar(data, parallel),
-            };
-            proba = calibrator.transform(&scores);
+            proba = calibrator.transform(&proba);
         }
         proba
     }
@@ -155,29 +215,32 @@ impl PerpetualBooster {
             ContributionsMethod::Shapley => predict_contributions_row_shapley,
             ContributionsMethod::Average | ContributionsMethod::ProbabilityChange => unreachable!(),
         };
-        // Clean this up..
-        // materializing a row, and then passing that to all of the
-        // trees seems to be the fastest approach (5X faster), we should test
-        // something like this for normal predictions.
-        if parallel {
-            data.index
-                .par_iter()
-                .zip(contribs.par_chunks_mut(data.cols + 1))
-                .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().for_each(|t| {
-                        row_pred_fn(t, &r_, c, &self.cfg.missing);
-                    });
-                });
+        let trees = self.get_prediction_trees();
+        if self.should_parallelize(parallel) {
+            self.install_parallel(|| {
+                data.index
+                    .par_iter()
+                    .zip(contribs.par_chunks_mut(bias_idx))
+                    .for_each_init(
+                        || vec![0.0_f64; data.cols],
+                        |row_buf, (row, c)| {
+                            data.write_row(*row, row_buf);
+                            for t in trees {
+                                row_pred_fn(t, row_buf, c, &self.cfg.missing);
+                            }
+                        },
+                    );
+            });
         } else {
+            let mut row_buf = vec![0.0_f64; data.cols];
             data.index
                 .iter()
-                .zip(contribs.chunks_mut(data.cols + 1))
+                .zip(contribs.chunks_mut(bias_idx))
                 .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().for_each(|t| {
-                        row_pred_fn(t, &r_, c, &self.cfg.missing);
-                    });
+                    data.write_row(*row, &mut row_buf);
+                    for t in trees {
+                        row_pred_fn(t, &row_buf, c, &self.cfg.missing);
+                    }
                 });
         }
 
@@ -188,16 +251,12 @@ impl PerpetualBooster {
     ///
     /// * `data` -  Either a Polars or Pandas DataFrame, or a 2 dimensional Numpy array.
     fn predict_contributions_average(&self, data: &Matrix<f64>, parallel: bool) -> Vec<f64> {
-        let weights: Vec<HashMap<usize, f64>> = if parallel {
-            self.get_prediction_trees()
-                .par_iter()
-                .map(|t| t.distribute_leaf_weights())
-                .collect()
+        let trees = self.get_prediction_trees();
+        let use_par = self.should_parallelize(parallel);
+        let weights: Vec<Vec<f64>> = if use_par {
+            self.install_parallel(|| trees.par_iter().map(|t| t.distribute_leaf_weights()).collect())
         } else {
-            self.get_prediction_trees()
-                .iter()
-                .map(|t| t.distribute_leaf_weights())
-                .collect()
+            trees.iter().map(|t| t.distribute_leaf_weights()).collect()
         };
         let mut contribs = vec![0.0; (data.cols + 1) * data.rows];
 
@@ -209,35 +268,31 @@ impl PerpetualBooster {
             .step_by(bias_idx)
             .for_each(|v| *v += self.base_score);
 
-        // Clean this up..
-        // materializing a row, and then passing that to all of the
-        // trees seems to be the fastest approach (5X faster), we should test
-        // something like this for normal predictions.
-        if parallel {
-            data.index
-                .par_iter()
-                .zip(contribs.par_chunks_mut(data.cols + 1))
-                .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees()
-                        .iter()
-                        .zip(weights.iter())
-                        .for_each(|(t, w)| {
-                            t.predict_contributions_row_average(&r_, c, w, &self.cfg.missing);
-                        });
-                });
+        if use_par {
+            self.install_parallel(|| {
+                data.index
+                    .par_iter()
+                    .zip(contribs.par_chunks_mut(bias_idx))
+                    .for_each_init(
+                        || vec![0.0_f64; data.cols],
+                        |row_buf, (row, c)| {
+                            data.write_row(*row, row_buf);
+                            for (t, w) in trees.iter().zip(weights.iter()) {
+                                t.predict_contributions_row_average(row_buf, c, w, &self.cfg.missing);
+                            }
+                        },
+                    );
+            });
         } else {
+            let mut row_buf = vec![0.0_f64; data.cols];
             data.index
                 .iter()
-                .zip(contribs.chunks_mut(data.cols + 1))
+                .zip(contribs.chunks_mut(bias_idx))
                 .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees()
-                        .iter()
-                        .zip(weights.iter())
-                        .for_each(|(t, w)| {
-                            t.predict_contributions_row_average(&r_, c, w, &self.cfg.missing);
-                        });
+                    data.write_row(*row, &mut row_buf);
+                    for (t, w) in trees.iter().zip(weights.iter()) {
+                        t.predict_contributions_row_average(&row_buf, c, w, &self.cfg.missing);
+                    }
                 });
         }
 
@@ -253,24 +308,31 @@ impl PerpetualBooster {
             .step_by(bias_idx)
             .for_each(|v| *v += odds(self.base_score));
 
-        if parallel {
-            data.index
-                .par_iter()
-                .zip(contribs.par_chunks_mut(data.cols + 1))
-                .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().fold(self.base_score, |acc, t| {
-                        t.predict_contributions_row_probability_change(&r_, c, &self.cfg.missing, acc)
-                    });
-                });
+        let trees = self.get_prediction_trees();
+        if self.should_parallelize(parallel) {
+            self.install_parallel(|| {
+                data.index
+                    .par_iter()
+                    .zip(contribs.par_chunks_mut(bias_idx))
+                    .for_each_init(
+                        || vec![0.0_f64; data.cols],
+                        |row_buf, (row, c)| {
+                            data.write_row(*row, row_buf);
+                            trees.iter().fold(self.base_score, |acc, t| {
+                                t.predict_contributions_row_probability_change(row_buf, c, &self.cfg.missing, acc)
+                            });
+                        },
+                    );
+            });
         } else {
+            let mut row_buf = vec![0.0_f64; data.cols];
             data.index
                 .iter()
-                .zip(contribs.chunks_mut(data.cols + 1))
+                .zip(contribs.chunks_mut(bias_idx))
                 .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().fold(self.base_score, |acc, t| {
-                        t.predict_contributions_row_probability_change(&r_, c, &self.cfg.missing, acc)
+                    data.write_row(*row, &mut row_buf);
+                    trees.iter().fold(self.base_score, |acc, t| {
+                        t.predict_contributions_row_probability_change(&row_buf, c, &self.cfg.missing, acc)
                     });
                 });
         }
@@ -301,16 +363,12 @@ impl PerpetualBooster {
     }
 
     fn predict_contributions_average_columnar(&self, data: &ColumnarMatrix<f64>, parallel: bool) -> Vec<f64> {
-        let weights: Vec<HashMap<usize, f64>> = if parallel {
-            self.get_prediction_trees()
-                .par_iter()
-                .map(|t| t.distribute_leaf_weights())
-                .collect()
+        let trees = self.get_prediction_trees();
+        let use_par = self.should_parallelize(parallel);
+        let weights: Vec<Vec<f64>> = if use_par {
+            self.install_parallel(|| trees.par_iter().map(|t| t.distribute_leaf_weights()).collect())
         } else {
-            self.get_prediction_trees()
-                .iter()
-                .map(|t| t.distribute_leaf_weights())
-                .collect()
+            trees.iter().map(|t| t.distribute_leaf_weights()).collect()
         };
         let mut contribs = vec![0.; (data.cols + 1) * data.rows];
         let bias_idx = data.cols + 1;
@@ -320,31 +378,32 @@ impl PerpetualBooster {
             .step_by(bias_idx)
             .for_each(|v| *v += self.base_score);
 
-        if parallel {
-            data.index
-                .par_iter()
-                .zip(contribs.par_chunks_mut(data.cols + 1))
-                .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees()
-                        .iter()
-                        .zip(weights.iter())
-                        .for_each(|(t, w)| {
-                            t.predict_contributions_row_average(&r_, c, w, &self.cfg.missing);
-                        });
-                });
+        let missing = self.cfg.missing;
+        if use_par {
+            self.install_parallel(|| {
+                data.index
+                    .par_iter()
+                    .zip(contribs.par_chunks_mut(bias_idx))
+                    .for_each_init(
+                        || vec![0.0_f64; data.cols],
+                        |row_buf, (row, c)| {
+                            data.write_row_or_missing(*row, missing, row_buf);
+                            for (t, w) in trees.iter().zip(weights.iter()) {
+                                t.predict_contributions_row_average(row_buf, c, w, &self.cfg.missing);
+                            }
+                        },
+                    );
+            });
         } else {
+            let mut row_buf = vec![0.0_f64; data.cols];
             data.index
                 .iter()
-                .zip(contribs.chunks_mut(data.cols + 1))
+                .zip(contribs.chunks_mut(bias_idx))
                 .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees()
-                        .iter()
-                        .zip(weights.iter())
-                        .for_each(|(t, w)| {
-                            t.predict_contributions_row_average(&r_, c, w, &self.cfg.missing);
-                        });
+                    data.write_row_or_missing(*row, missing, &mut row_buf);
+                    for (t, w) in trees.iter().zip(weights.iter()) {
+                        t.predict_contributions_row_average(&row_buf, c, w, &self.cfg.missing);
+                    }
                 });
         }
 
@@ -364,24 +423,32 @@ impl PerpetualBooster {
             .step_by(bias_idx)
             .for_each(|v| *v += odds(self.base_score));
 
-        if parallel {
-            data.index
-                .par_iter()
-                .zip(contribs.par_chunks_mut(data.cols + 1))
-                .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().fold(self.base_score, |acc, t| {
-                        t.predict_contributions_row_probability_change(&r_, c, &self.cfg.missing, acc)
-                    });
-                });
+        let trees = self.get_prediction_trees();
+        let missing = self.cfg.missing;
+        if self.should_parallelize(parallel) {
+            self.install_parallel(|| {
+                data.index
+                    .par_iter()
+                    .zip(contribs.par_chunks_mut(bias_idx))
+                    .for_each_init(
+                        || vec![0.0_f64; data.cols],
+                        |row_buf, (row, c)| {
+                            data.write_row_or_missing(*row, missing, row_buf);
+                            trees.iter().fold(self.base_score, |acc, t| {
+                                t.predict_contributions_row_probability_change(row_buf, c, &self.cfg.missing, acc)
+                            });
+                        },
+                    );
+            });
         } else {
+            let mut row_buf = vec![0.0_f64; data.cols];
             data.index
                 .iter()
-                .zip(contribs.chunks_mut(data.cols + 1))
+                .zip(contribs.chunks_mut(bias_idx))
                 .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().fold(self.base_score, |acc, t| {
-                        t.predict_contributions_row_probability_change(&r_, c, &self.cfg.missing, acc)
+                    data.write_row_or_missing(*row, missing, &mut row_buf);
+                    trees.iter().fold(self.base_score, |acc, t| {
+                        t.predict_contributions_row_probability_change(&row_buf, c, &self.cfg.missing, acc)
                     });
                 });
         }
@@ -409,25 +476,33 @@ impl PerpetualBooster {
             ContributionsMethod::Shapley => predict_contributions_row_shapley,
             ContributionsMethod::Average | ContributionsMethod::ProbabilityChange => unreachable!(),
         };
-        if parallel {
-            data.index
-                .par_iter()
-                .zip(contribs.par_chunks_mut(data.cols + 1))
-                .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().for_each(|t| {
-                        row_pred_fn(t, &r_, c, &self.cfg.missing);
-                    });
-                });
+        let trees = self.get_prediction_trees();
+        let missing = self.cfg.missing;
+        if self.should_parallelize(parallel) {
+            self.install_parallel(|| {
+                data.index
+                    .par_iter()
+                    .zip(contribs.par_chunks_mut(bias_idx))
+                    .for_each_init(
+                        || vec![0.0_f64; data.cols],
+                        |row_buf, (row, c)| {
+                            data.write_row_or_missing(*row, missing, row_buf);
+                            for t in trees {
+                                row_pred_fn(t, row_buf, c, &self.cfg.missing);
+                            }
+                        },
+                    );
+            });
         } else {
+            let mut row_buf = vec![0.0_f64; data.cols];
             data.index
                 .iter()
-                .zip(contribs.chunks_mut(data.cols + 1))
+                .zip(contribs.chunks_mut(bias_idx))
                 .for_each(|(row, c)| {
-                    let r_ = data.get_row(*row);
-                    self.get_prediction_trees().iter().for_each(|t| {
-                        row_pred_fn(t, &r_, c, &self.cfg.missing);
-                    });
+                    data.write_row_or_missing(*row, missing, &mut row_buf);
+                    for t in trees {
+                        row_pred_fn(t, &row_buf, c, &self.cfg.missing);
+                    }
                 });
         }
         contribs
@@ -460,17 +535,12 @@ impl PerpetualBooster {
         let n_samples = data.rows;
         let mut results = vec![vec![self.base_score; n]; n_samples];
 
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights(data, parallel, &self.cfg.missing);
+        let use_par = self.should_parallelize(parallel);
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            let tree_weights = tree.predict_weights(data, use_par, &self.cfg.missing);
             for (i, row_weights) in tree_weights.iter().enumerate() {
-                // Ensure reproducible results for each sample across different runs
-                // by hashing the provided seed with the sample index and tree index.
-                let mut rng = rand::rngs::StdRng::seed_from_u64(
-                    self.cfg
-                        .seed
-                        .wrapping_add(i as u64)
-                        .wrapping_add(tree.nodes.len() as u64),
-                );
+                let mut rng =
+                    rand::rngs::StdRng::seed_from_u64(mix_dist_seed(self.cfg.seed, tree_idx as u64, i as u64));
                 for val in results[i].iter_mut().take(n) {
                     let idx = rng.random_range(0..5);
                     *val += row_weights[idx] as f64;
@@ -494,15 +564,12 @@ impl PerpetualBooster {
         let n_samples = data.index.len();
         let mut results = vec![vec![self.base_score; n]; n_samples];
 
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights_columnar(data, parallel, &self.cfg.missing);
+        let use_par = self.should_parallelize(parallel);
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            let tree_weights = tree.predict_weights_columnar(data, use_par, &self.cfg.missing);
             for (i, row_weights) in tree_weights.iter().enumerate() {
-                let mut rng = rand::rngs::StdRng::seed_from_u64(
-                    self.cfg
-                        .seed
-                        .wrapping_add(i as u64)
-                        .wrapping_add(tree.nodes.len() as u64),
-                );
+                let mut rng =
+                    rand::rngs::StdRng::seed_from_u64(mix_dist_seed(self.cfg.seed, tree_idx as u64, i as u64));
                 for val in results[i].iter_mut().take(n) {
                     let idx = rng.random_range(0..5);
                     *val += row_weights[idx] as f64;
@@ -702,7 +769,7 @@ mod tests {
             left_cats: None,
             stats: None,
         };
-        tree.nodes.insert(0, root);
+        tree.nodes.push(root);
         tree.n_leaves = 1;
         booster.trees = vec![tree];
         booster

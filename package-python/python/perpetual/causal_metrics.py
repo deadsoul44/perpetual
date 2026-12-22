@@ -24,13 +24,68 @@ def _sort_by_uplift(
     uplift_score: np.ndarray,
     sample_weight: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
-    """Sort arrays by descending uplift score."""
-    order = np.argsort(-uplift_score)
-    y_s = np.asarray(y)[order]
-    w_s = np.asarray(w)[order]
-    u_s = np.asarray(uplift_score)[order]
-    sw_s = np.asarray(sample_weight)[order] if sample_weight is not None else None
+    """Sort arrays deterministically by descending uplift score."""
+    u_arr = np.asarray(uplift_score)
+    order = np.argsort(-u_arr, kind="mergesort")
+    y_s = np.asarray(y, dtype=float)[order]
+    w_s = np.asarray(w, dtype=float)[order]
+    u_s = u_arr[order]
+    sw_s = (
+        np.asarray(sample_weight, dtype=float)[order]
+        if sample_weight is not None
+        else None
+    )
     return y_s, w_s, u_s, sw_s
+
+
+def _tie_averaged_cumsums(
+    y_s: np.ndarray, w_s: np.ndarray, u_s: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute cumulative treated/control counts and outcomes averaged over tied uplift blocks.
+
+    When all ``u_s`` are distinct, this is identical to ``np.cumsum``. When ties occur
+    (e.g. tree leaf predictions or constant uplift scores), interpolating linearly across
+    each tied block computes the exact expectation over uniform tie-breaking, making all
+    uplift/Qini metrics invariant to input sample order.
+    """
+    n = len(y_s)
+    if n == 0:
+        empty = np.empty(0, dtype=float)
+        return empty, empty, empty, empty
+
+    n_treat = np.cumsum(w_s, dtype=float)
+    n_control = np.cumsum(1.0 - w_s, dtype=float)
+    y_treat = np.cumsum(y_s * w_s, dtype=float)
+    y_control = np.cumsum(y_s * (1.0 - w_s), dtype=float)
+
+    diffs = u_s[1:] != u_s[:-1]
+    if np.all(diffs):
+        return n_treat, n_control, y_treat, y_control
+
+    boundaries = np.concatenate(([0], np.flatnonzero(diffs) + 1, [n]))
+    for b_idx in range(len(boundaries) - 1):
+        start = boundaries[b_idx]
+        end = boundaries[b_idx + 1]
+        m = end - start
+        if m <= 1:
+            continue
+        prev_nt = 0.0 if start == 0 else n_treat[start - 1]
+        prev_nc = 0.0 if start == 0 else n_control[start - 1]
+        prev_yt = 0.0 if start == 0 else y_treat[start - 1]
+        prev_yc = 0.0 if start == 0 else y_control[start - 1]
+
+        d_nt = n_treat[end - 1] - prev_nt
+        d_nc = n_control[end - 1] - prev_nc
+        d_yt = y_treat[end - 1] - prev_yt
+        d_yc = y_control[end - 1] - prev_yc
+
+        steps = np.arange(1, m + 1, dtype=float) / float(m)
+        n_treat[start:end] = prev_nt + steps * d_nt
+        n_control[start:end] = prev_nc + steps * d_nc
+        y_treat[start:end] = prev_yt + steps * d_yt
+        y_control[start:end] = prev_yc + steps * d_yc
+
+    return n_treat, n_control, y_treat, y_control
 
 
 # ---------------------------------------------------------------------------
@@ -45,10 +100,10 @@ def cumulative_gain_curve(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Compute the cumulative gain (uplift) curve.
 
-    Samples are sorted by ``uplift_score`` in descending order.  At each
-    fraction of the population the observed uplift (difference in conversion
-    rates between treated and control) multiplied by the fraction of the
-    population seen so far is computed.
+    Samples are sorted by ``uplift_score`` in descending order (averaging over
+    ties). At each fraction of the population the observed uplift (difference
+    in conversion rates between treated and control) multiplied by the fraction
+    of the population seen so far is computed.
 
     Parameters
     ----------
@@ -62,17 +117,16 @@ def cumulative_gain_curve(
     Returns
     -------
     fractions : ndarray of shape (n_samples,)
-        Fraction of population from 0 to 1.
+        Fraction of population from 1/n to 1.
     gains : ndarray of shape (n_samples,)
         Cumulative gain at each fraction.
     """
-    y_s, w_s, _, _ = _sort_by_uplift(y_true, w_true, uplift_score)
+    y_s, w_s, u_s, _ = _sort_by_uplift(y_true, w_true, uplift_score)
     n = len(y_s)
+    if n == 0:
+        return np.empty(0, dtype=float), np.empty(0, dtype=float)
 
-    n_treat = np.cumsum(w_s).astype(float)
-    n_control = np.cumsum(1 - w_s).astype(float)
-    y_treat = np.cumsum(y_s * w_s).astype(float)
-    y_control = np.cumsum(y_s * (1 - w_s)).astype(float)
+    n_treat, n_control, y_treat, y_control = _tie_averaged_cumsums(y_s, w_s, u_s)
 
     # Avoid division by zero.
     rate_treat = np.divide(
@@ -120,7 +174,10 @@ def auuc(
         AUUC value.
     """
     fracs, gains = cumulative_gain_curve(y_true, w_true, uplift_score)
-    area = float(np.trapezoid(gains, fracs))
+    # Include the (0.0, 0.0) origin so the [0, 1/n] segment is integrated accurately.
+    fracs_with_origin = np.concatenate([[0.0], fracs])
+    gains_with_origin = np.concatenate([[0.0], gains])
+    area = float(np.trapezoid(gains_with_origin, fracs_with_origin))
 
     if normalize:
         # Random model area = 0.5 * overall_uplift
@@ -168,13 +225,10 @@ def qini_curve(
     qini : ndarray of shape (n_samples + 1,)
         Qini value at each fraction (starts at 0).
     """
-    y_s, w_s, _, _ = _sort_by_uplift(y_true, w_true, uplift_score)
+    y_s, w_s, u_s, _ = _sort_by_uplift(y_true, w_true, uplift_score)
     n = len(y_s)
 
-    n_treat = np.cumsum(w_s).astype(float)
-    n_control = np.cumsum(1 - w_s).astype(float)
-    y_treat = np.cumsum(y_s * w_s).astype(float)
-    y_control = np.cumsum(y_s * (1 - w_s)).astype(float)
+    n_treat, n_control, y_treat, y_control = _tie_averaged_cumsums(y_s, w_s, u_s)
 
     # Qini: Y_treat - Y_control * (N_treat / N_control)  (adjusted for group sizes)
     adj_control = np.divide(
@@ -186,7 +240,9 @@ def qini_curve(
     qini = y_treat - adj_control
 
     # Prepend origin
-    fractions = np.concatenate([[0.0], np.arange(1, n + 1) / n])
+    fractions = (
+        np.concatenate([[0.0], np.arange(1, n + 1) / n]) if n > 0 else np.array([0.0])
+    )
     qini = np.concatenate([[0.0], qini])
 
     return fractions, qini

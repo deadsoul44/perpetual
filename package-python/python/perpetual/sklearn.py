@@ -14,10 +14,10 @@ from typing_extensions import Self
 from perpetual.booster import PerpetualBooster
 
 try:
-    from sklearn.base import ClassifierMixin, RegressorMixin
+    from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
     from sklearn.metrics import accuracy_score, r2_score
 except ImportError:  # scikit-learn is an optional dependency
-    ClassifierMixin = RegressorMixin = object
+    BaseEstimator = ClassifierMixin = RegressorMixin = object
 
     def accuracy_score(*args, **kwargs):  # type: ignore[misc]
         """Fail with an actionable message, `score` needs scikit-learn."""
@@ -28,7 +28,7 @@ except ImportError:  # scikit-learn is an optional dependency
     r2_score = accuracy_score
 
 
-class PerpetualClassifier(PerpetualBooster, ClassifierMixin):
+class PerpetualClassifier(PerpetualBooster, ClassifierMixin, BaseEstimator):
     """
     A scikit-learn compatible classifier based on PerpetualBooster.
     Uses 'LogLoss' as the default objective.
@@ -199,7 +199,14 @@ class PerpetualClassifier(PerpetualBooster, ClassifierMixin):
         # Check if objective is appropriate for classification if it's a string
         if (
             isinstance(self.objective, str)
-            and self.objective not in ["LogLoss"]
+            and self.objective
+            not in (
+                "LogLoss",
+                "BrierLoss",
+                "HingeLoss",
+                "CrossEntropyLoss",
+                "CrossEntropyLambdaLoss",
+            )
             and not self.objective.startswith("Custom")
         ):
             warnings.warn(
@@ -211,7 +218,7 @@ class PerpetualClassifier(PerpetualBooster, ClassifierMixin):
         return super().fit(X, y, sample_weight=sample_weight, **fit_params)
 
 
-class PerpetualRegressor(PerpetualBooster, RegressorMixin):
+class PerpetualRegressor(PerpetualBooster, RegressorMixin, BaseEstimator):
     """
     A scikit-learn compatible regressor based on PerpetualBooster.
     Uses 'SquaredLoss' as the default objective.
@@ -363,12 +370,19 @@ class PerpetualRegressor(PerpetualBooster, RegressorMixin):
         if (
             isinstance(self.objective, str)
             and self.objective
-            not in [
+            not in (
                 "SquaredLoss",
                 "QuantileLoss",
                 "HuberLoss",
                 "AdaptiveHuberLoss",
-            ]
+                "FairLoss",
+                "AbsoluteLoss",
+                "SquaredLogLoss",
+                "MapeLoss",
+                "PoissonLoss",
+                "GammaLoss",
+                "TweedieLoss",
+            )
             and not self.objective.startswith("Custom")
         ):
             warnings.warn(
@@ -399,7 +413,7 @@ class PerpetualRegressor(PerpetualBooster, RegressorMixin):
 
 
 class PerpetualRanker(
-    PerpetualBooster, RegressorMixin
+    PerpetualBooster, RegressorMixin, BaseEstimator
 ):  # Ranking models sometimes inherit from RegressorMixin for compatibility
     """
     A scikit-learn compatible ranker based on PerpetualBooster.

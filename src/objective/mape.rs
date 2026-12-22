@@ -92,6 +92,38 @@ impl ObjectiveFunction for MapeLoss {
         }
     }
 
+    #[inline]
+    fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
+        // Exact minimizer of sum_i w_i * |y_i - c| / max(|y_i|, eps) is the
+        // (w_i / max(|y_i|, eps))-weighted median of y.
+        let eps = 1e-4_f64;
+        let mut pairs: Vec<(f64, f64)> = match sample_weight {
+            Some(w) => y
+                .iter()
+                .zip(w.iter())
+                .map(|(&yi, &wi)| (yi, wi.max(0.0) / yi.abs().max(eps)))
+                .collect(),
+            None => y.iter().map(|&yi| (yi, 1.0 / yi.abs().max(eps))).collect(),
+        };
+        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let total_w: f64 = pairs.iter().map(|&(_, wi)| wi).sum();
+        if total_w <= 0.0 {
+            return pairs[pairs.len() / 2].0;
+        }
+        let half_w = 0.5 * total_w;
+        let mut cum_w = 0.0;
+        for &(yi, wi) in &pairs {
+            cum_w += wi;
+            if cum_w >= half_w {
+                return yi;
+            }
+        }
+        pairs.last().unwrap().0
+    }
+
     fn default_metric(&self) -> Metric {
         Metric::RootMeanSquaredError
     }
@@ -200,8 +232,13 @@ mod tests {
     fn test_mape_loss_init() {
         let y = vec![1.0, 2.0, 3.0];
         let loss_fn = MapeLoss::default();
-        // Default initial_value is mean = 2.0
-        assert_eq!(loss_fn.initial_value(&y, None, None), 2.0);
+        // (1/|y_i|)-weighted median of [1, 2, 3] has weights [1, 1/2, 1/3] (total 11/6, half 11/12) -> 1.0,
+        // which achieves lower MAPE (7/18) than the unweighted mean 2.0 (8/18).
+        let init = loss_fn.initial_value(&y, None, None);
+        assert_eq!(init, 1.0);
+        let loss_at_init: f32 = loss_fn.loss(&y, &[init; 3], None, None).iter().sum();
+        let loss_at_mean: f32 = loss_fn.loss(&y, &[2.0; 3], None, None).iter().sum();
+        assert!(loss_at_init < loss_at_mean);
     }
 
     #[test]

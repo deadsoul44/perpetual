@@ -6,26 +6,75 @@ use std::collections::HashSet;
 
 use crate::data::{ColumnarMatrix, FloatData, JaggedMatrix, Matrix};
 use crate::errors::PerpetualError;
-use crate::utils::{is_missing, map_bin, percentiles};
+use crate::utils::{is_missing, map_bin, percentiles, percentiles_from_sorted};
+use rayon::prelude::*;
 
-/// If there are fewer unique values than their are
-/// percentiles, just return the unique values of the
-/// vectors.
-///
-/// * `v` - A numeric slice to calculate percentiles for.
-/// * `sample_weight` - Instance weights for each row in the data.
-fn percentiles_or_value<T>(v: &[T], sample_weight: &[T], pcts: &[T]) -> Vec<T>
-where
-    T: FloatData<T>,
-{
-    let mut v_u = v.to_owned();
-    v_u.sort_unstable_by(|a, b| a.total_cmp(b));
-    v_u.dedup();
-    if v_u.len() <= pcts.len() + 1 {
-        v_u
-    } else {
-        percentiles(v, sample_weight, pcts)
+/// Compute numerical cut points without redundant double sorting or unit-weight allocations.
+fn compute_numerical_cuts(no_miss: &mut [f64], sample_weight: Option<&[f64]>, pcts: &[f64]) -> Vec<f64> {
+    if no_miss.is_empty() {
+        return vec![f64::MAX];
     }
+    match sample_weight {
+        None => {
+            no_miss.sort_unstable_by(|a, b| a.total_cmp(b));
+            // Check unique count in-place on a copy only if small, or count distinct runs
+            let mut distinct = 1usize;
+            for w in no_miss.windows(2) {
+                if w[0] != w[1] {
+                    distinct += 1;
+                    if distinct > pcts.len() + 1 {
+                        break;
+                    }
+                }
+            }
+            let mut col_cuts = if distinct <= pcts.len() + 1 {
+                let mut u = no_miss.to_vec();
+                u.dedup();
+                u
+            } else {
+                percentiles_from_sorted(no_miss, pcts)
+            };
+            col_cuts.push(f64::MAX);
+            col_cuts.dedup();
+            col_cuts
+        }
+        Some(w) => {
+            let mut v_u = no_miss.to_vec();
+            v_u.sort_unstable_by(|a, b| a.total_cmp(b));
+            v_u.dedup();
+            let mut col_cuts = if v_u.len() <= pcts.len() + 1 {
+                v_u
+            } else {
+                percentiles(no_miss, w, pcts)
+            };
+            col_cuts.push(f64::MAX);
+            col_cuts.dedup();
+            col_cuts
+        }
+    }
+}
+
+/// Validate and compute categorical cut points from non-missing values.
+fn compute_categorical_cuts(no_miss: &[f64]) -> Result<Vec<f64>, PerpetualError> {
+    let max_cat_allowed = (u16::MAX - 1) as f64;
+    let mut col_cuts: Vec<f64> = Vec::new();
+    let mut seen: HashSet<u16> = HashSet::new();
+    for &e in no_miss {
+        if !e.is_finite() || e < 0.0 || e >= max_cat_allowed {
+            return Err(PerpetualError::InvalidParameter(
+                "categorical_features".to_string(),
+                format!("non-negative category codes < {}", u16::MAX - 1),
+                e.to_string(),
+            ));
+        }
+        let code = e as u16;
+        if seen.insert(code) {
+            col_cuts.push(code as f64);
+        }
+    }
+    col_cuts.sort_unstable_by(|a, b| a.total_cmp(b));
+    col_cuts.push(f64::MAX);
+    Ok(col_cuts)
 }
 
 // We want to be able to bin our dataset into discrete buckets.
@@ -56,19 +105,30 @@ pub struct BinnedData<T> {
 /// * `cuts` - A slice of Vectors, where the vectors are the corresponding
 ///   cut values for each of the columns.
 fn bin_matrix_from_cuts<T: FloatData<T>>(data: &Matrix<T>, cuts: &JaggedMatrix<T>, missing: &T) -> Vec<u16> {
-    // loop through the matrix, binning the data.
-    // We will determine the column we are in, by
-    // using the modulo operator, on the record value.
-    data.data
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let col = i / data.rows;
-            // This will always be smaller than u16::MAX so we
-            // are good to just unwrap here.
-            map_bin(cuts.get_col(col), v, missing).unwrap()
-        })
-        .collect()
+    let total = data.rows * data.cols;
+    let mut result = vec![0u16; total];
+    if data.rows == 0 || data.cols == 0 {
+        return result;
+    }
+    let use_parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 && data.cols > 1;
+    if use_parallel {
+        result.par_chunks_mut(data.rows).enumerate().for_each(|(col, out_col)| {
+            let col_data = data.get_col(col);
+            let col_cuts = cuts.get_col(col);
+            for (dst, v) in out_col.iter_mut().zip(col_data.iter()) {
+                *dst = map_bin(col_cuts, v, missing).unwrap();
+            }
+        });
+    } else {
+        for (col, out_col) in result.chunks_mut(data.rows).enumerate() {
+            let col_data = data.get_col(col);
+            let col_cuts = cuts.get_col(col);
+            for (dst, v) in out_col.iter_mut().zip(col_data.iter()) {
+                *dst = map_bin(col_cuts, v, missing).unwrap();
+            }
+        }
+    }
+    result
 }
 
 /// Convert a columnar matrix of data into a binned matrix (column-major output).
@@ -78,19 +138,34 @@ fn bin_columnar_matrix_from_cuts<T: FloatData<T>>(
     cuts: &JaggedMatrix<T>,
     missing: &T,
 ) -> Vec<u16> {
-    // Build column-major output by iterating through each column.
-    // We iterate exactly `data.rows` elements per column to avoid
-    // reading Arrow buffer padding bytes that extend beyond the
-    // logical row count.
-    let mut result = Vec::with_capacity(data.rows * data.cols);
-    for col in 0..data.cols {
-        let col_data = data.get_col(col);
-        let col_cuts = cuts.get_col(col);
-        for (row, v) in col_data.iter().enumerate().take(data.rows) {
-            if data.is_valid(row, col) {
-                result.push(map_bin(col_cuts, v, missing).unwrap());
-            } else {
-                result.push(0);
+    let total = data.rows * data.cols;
+    let mut result = vec![0u16; total];
+    if data.rows == 0 || data.cols == 0 {
+        return result;
+    }
+    let use_parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 && data.cols > 1;
+    if use_parallel {
+        result.par_chunks_mut(data.rows).enumerate().for_each(|(col, out_col)| {
+            let col_data = data.get_col(col);
+            let col_cuts = cuts.get_col(col);
+            for (row, (dst, v)) in out_col.iter_mut().zip(col_data.iter().take(data.rows)).enumerate() {
+                *dst = if data.is_valid(row, col) {
+                    map_bin(col_cuts, v, missing).unwrap()
+                } else {
+                    0
+                };
+            }
+        });
+    } else {
+        for (col, out_col) in result.chunks_mut(data.rows).enumerate() {
+            let col_data = data.get_col(col);
+            let col_cuts = cuts.get_col(col);
+            for (row, (dst, v)) in out_col.iter_mut().zip(col_data.iter().take(data.rows)).enumerate() {
+                *dst = if data.is_valid(row, col) {
+                    map_bin(col_cuts, v, missing).unwrap()
+                } else {
+                    0
+                };
             }
         }
     }
@@ -110,76 +185,59 @@ pub fn bin_matrix(
     missing: f64,
     cat_index: Option<&HashSet<usize>>,
 ) -> Result<BinnedData<f64>, PerpetualError> {
-    let mut pcts = Vec::new();
     let nbins_ = f64::from_u16(nbins);
-    for i in 0..nbins {
-        let v = f64::from_u16(i) / nbins_;
-        pcts.push(v);
-    }
+    let pcts: Vec<f64> = (0..nbins).map(|i| f64::from_u16(i) / nbins_).collect();
 
-    let s_w = vec![1.0; data.rows];
-    let weight = match sample_weight {
-        Some(sample_weight) => sample_weight,
-        None => &s_w,
-    };
-
-    let to_remove = match cat_index {
-        Some(cat_index) => HashSet::from_iter(cat_index),
-        None => HashSet::new(),
-    };
-    let mut num_index: Vec<usize> = (0..data.cols).collect();
-    num_index.retain(|e| !to_remove.contains(e));
-    let num_index_set: HashSet<usize> = HashSet::from_iter(num_index);
-
-    // First we need to generate the bins for each of the columns.
-    // We will loop through all of the columns, and generate the cuts.
-    let mut cuts = JaggedMatrix::new();
-    let mut nunique = Vec::new();
-    for i in 0..data.cols {
-        let (no_miss, w): (Vec<f64>, Vec<f64>) = data
-            .get_col(i)
-            .iter()
-            .zip(weight.iter())
-            // It is unrecoverable if they have provided missing values in
-            // the data other than the specificized missing.
-            .filter(|(v, _)| !is_missing(v, &missing))
-            .unzip();
-        assert_eq!(no_miss.len(), w.len());
-
-        if num_index_set.contains(&i) {
-            let mut col_cuts = percentiles_or_value(&no_miss, &w, &pcts);
-            col_cuts.push(f64::MAX);
-            col_cuts.dedup();
-            // if col_cuts.len() < 2 {
-            //     return Err(PerpetualError::NoVariance(i));
-            // }
-            // There will be one less bins, then there are cuts.
-            // The first value will be for missing.
-            nunique.push(col_cuts.len());
-            let l = col_cuts.len();
-            cuts.data.extend(col_cuts);
-            let e = match cuts.ends.last() {
-                Some(v) => v + l,
-                None => l,
-            };
-            cuts.ends.push(e);
-        } else {
-            // There will be number of bins as many as number of categories. Number of bins for categorical features is not limited currently.
-            let col_categories: HashSet<u16> = HashSet::from_iter(no_miss.iter().map(|&e| e as u16));
-            let mut col_cuts: Vec<f64> = col_categories.iter().map(|&e| e as f64).collect();
-            col_cuts.sort_unstable_by(|a, b| a.total_cmp(b));
-            col_cuts.push(f64::MAX);
-            nunique.push(col_cuts.len());
-            let l = col_cuts.len();
-            cuts.data.extend(col_cuts);
-            let e = match cuts.ends.last() {
-                Some(v) => v + l,
-                None => l,
-            };
-            cuts.ends.push(e);
+    let compute_col = |i: usize| -> Result<Vec<f64>, PerpetualError> {
+        let is_cat = cat_index.is_some_and(|c| c.contains(&i));
+        let col_slice = data.get_col(i);
+        match sample_weight {
+            None => {
+                let mut no_miss: Vec<f64> = col_slice.iter().copied().filter(|v| !is_missing(v, &missing)).collect();
+                if is_cat {
+                    compute_categorical_cuts(&no_miss)
+                } else {
+                    Ok(compute_numerical_cuts(&mut no_miss, None, &pcts))
+                }
+            }
+            Some(weight) => {
+                if is_cat {
+                    let no_miss: Vec<f64> = col_slice.iter().copied().filter(|v| !is_missing(v, &missing)).collect();
+                    compute_categorical_cuts(&no_miss)
+                } else {
+                    let mut no_miss = Vec::with_capacity(col_slice.len());
+                    let mut w_no_miss = Vec::with_capacity(col_slice.len());
+                    for (&v, &w) in col_slice.iter().zip(weight.iter()) {
+                        if !is_missing(&v, &missing) {
+                            no_miss.push(v);
+                            w_no_miss.push(w);
+                        }
+                    }
+                    Ok(compute_numerical_cuts(&mut no_miss, Some(&w_no_miss), &pcts))
+                }
+            }
         }
-    }
+    };
 
+    let use_parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 && data.cols > 1;
+    let col_cuts_list: Vec<Vec<f64>> = if use_parallel {
+        (0..data.cols)
+            .into_par_iter()
+            .map(compute_col)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        (0..data.cols).map(compute_col).collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut cuts = JaggedMatrix::new();
+    let mut nunique = Vec::with_capacity(data.cols);
+    for col_cuts in col_cuts_list {
+        let l = col_cuts.len();
+        nunique.push(l);
+        cuts.data.extend(col_cuts);
+        let e = cuts.ends.last().map_or(l, |v| v + l);
+        cuts.ends.push(e);
+    }
     cuts.cols = cuts.ends.len();
     cuts.n_records = cuts.data.len();
 
@@ -205,68 +263,69 @@ pub fn bin_columnar_matrix(
     missing: f64,
     cat_index: Option<&HashSet<usize>>,
 ) -> Result<BinnedData<f64>, PerpetualError> {
-    let mut pcts = Vec::new();
     let nbins_ = f64::from_u16(nbins);
-    for i in 0..nbins {
-        let v = f64::from_u16(i) / nbins_;
-        pcts.push(v);
-    }
+    let pcts: Vec<f64> = (0..nbins).map(|i| f64::from_u16(i) / nbins_).collect();
 
-    let s_w = vec![1.0; data.rows];
-    let weight = match sample_weight {
-        Some(sample_weight) => sample_weight,
-        None => &s_w,
+    let compute_col = |i: usize| -> Result<Vec<f64>, PerpetualError> {
+        let is_cat = cat_index.is_some_and(|c| c.contains(&i));
+        let col_slice = &data.get_col(i)[..data.rows];
+        match sample_weight {
+            None => {
+                let mut no_miss: Vec<f64> = col_slice
+                    .iter()
+                    .enumerate()
+                    .filter(|(row, v)| data.is_valid(*row, i) && !is_missing(v, &missing))
+                    .map(|(_, &v)| v)
+                    .collect();
+                if is_cat {
+                    compute_categorical_cuts(&no_miss)
+                } else {
+                    Ok(compute_numerical_cuts(&mut no_miss, None, &pcts))
+                }
+            }
+            Some(weight) => {
+                if is_cat {
+                    let no_miss: Vec<f64> = col_slice
+                        .iter()
+                        .enumerate()
+                        .filter(|(row, v)| data.is_valid(*row, i) && !is_missing(v, &missing))
+                        .map(|(_, &v)| v)
+                        .collect();
+                    compute_categorical_cuts(&no_miss)
+                } else {
+                    let mut no_miss = Vec::with_capacity(data.rows);
+                    let mut w_no_miss = Vec::with_capacity(data.rows);
+                    for (row, (&v, &w)) in col_slice.iter().zip(weight.iter()).enumerate() {
+                        if data.is_valid(row, i) && !is_missing(&v, &missing) {
+                            no_miss.push(v);
+                            w_no_miss.push(w);
+                        }
+                    }
+                    Ok(compute_numerical_cuts(&mut no_miss, Some(&w_no_miss), &pcts))
+                }
+            }
+        }
     };
 
-    let to_remove = match cat_index {
-        Some(cat_index) => HashSet::from_iter(cat_index),
-        None => HashSet::new(),
+    let use_parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 && data.cols > 1;
+    let col_cuts_list: Vec<Vec<f64>> = if use_parallel {
+        (0..data.cols)
+            .into_par_iter()
+            .map(compute_col)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        (0..data.cols).map(compute_col).collect::<Result<Vec<_>, _>>()?
     };
-    let mut num_index: Vec<usize> = (0..data.cols).collect();
-    num_index.retain(|e| !to_remove.contains(e));
-    let num_index_set: HashSet<usize> = HashSet::from_iter(num_index);
 
     let mut cuts = JaggedMatrix::new();
-    let mut nunique = Vec::new();
-    for i in 0..data.cols {
-        let (no_miss, w): (Vec<f64>, Vec<f64>) = data
-            .get_col(i)
-            .iter()
-            .zip(weight.iter())
-            .enumerate()
-            .filter(|(row, (v, _))| data.is_valid(*row, i) && !is_missing(v, &missing))
-            .map(|(_, (v, w))| (v, w))
-            .unzip();
-        assert_eq!(no_miss.len(), w.len());
-
-        if num_index_set.contains(&i) {
-            let mut col_cuts = percentiles_or_value(&no_miss, &w, &pcts);
-            col_cuts.push(f64::MAX);
-            col_cuts.dedup();
-            nunique.push(col_cuts.len());
-            let l = col_cuts.len();
-            cuts.data.extend(col_cuts);
-            let e = match cuts.ends.last() {
-                Some(v) => v + l,
-                None => l,
-            };
-            cuts.ends.push(e);
-        } else {
-            let col_categories: HashSet<u16> = HashSet::from_iter(no_miss.iter().map(|&e| e as u16));
-            let mut col_cuts: Vec<f64> = col_categories.iter().map(|&e| e as f64).collect();
-            col_cuts.sort_unstable_by(|a, b| a.total_cmp(b));
-            col_cuts.push(f64::MAX);
-            nunique.push(col_cuts.len());
-            let l = col_cuts.len();
-            cuts.data.extend(col_cuts);
-            let e = match cuts.ends.last() {
-                Some(v) => v + l,
-                None => l,
-            };
-            cuts.ends.push(e);
-        }
+    let mut nunique = Vec::with_capacity(data.cols);
+    for col_cuts in col_cuts_list {
+        let l = col_cuts.len();
+        nunique.push(l);
+        cuts.data.extend(col_cuts);
+        let e = cuts.ends.last().map_or(l, |v| v + l);
+        cuts.ends.push(e);
     }
-
     cuts.cols = cuts.ends.len();
     cuts.n_records = cuts.data.len();
 

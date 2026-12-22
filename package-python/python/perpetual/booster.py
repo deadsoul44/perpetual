@@ -21,6 +21,8 @@ from perpetual.serialize import BaseSerializer, ObjectSerializer
 from perpetual.types import BoosterType, MultiOutputBoosterType
 from perpetual.utils import (
     CONTRIBUTION_METHODS,
+    _detect_missing_mask,
+    _encode_categories,
     _squeeze_single_column,
     convert_input_array,
     convert_input_frame,
@@ -30,6 +32,27 @@ from perpetual.utils import (
     transform_input_frame_columnar,
     type_df,
 )
+
+
+def _decode_left_cats(left_cats_val: Any) -> List[int]:
+    """Decode Perpetual's hex-encoded category bitset into sorted integer category IDs."""
+    if not left_cats_val:
+        return []
+    if isinstance(left_cats_val, str):
+        raw_bytes = bytes.fromhex(left_cats_val)
+    elif isinstance(left_cats_val, (bytes, bytearray)):
+        raw_bytes = bytes(left_cats_val)
+    else:
+        return sorted(int(c) for c in left_cats_val)
+    decoded: List[int] = []
+    for byte_idx, b in enumerate(raw_bytes):
+        if b:
+            base = byte_idx * 8
+            for bit in range(8):
+                if (b >> bit) & 1:
+                    decoded.append(base + bit)
+    return decoded
+
 
 MultiOutputBooster = CrateMultiOutputBooster
 
@@ -1386,13 +1409,53 @@ class PerpetualBooster:
             raise ValueError(
                 f"The parameter `feature` must be a string, or an int, however an object of type {type(feature)} was passed."
             )
+        feature_name = (
+            self.feature_names_in_[feature_idx]
+            if getattr(self, "feature_names_in_", None)
+            and feature_idx < len(self.feature_names_in_)
+            else str(feature_idx)
+        )
+        if self.cat_mapping and feature_name in self.cat_mapping:
+            categories = self.cat_mapping[feature_name][1:]
+            raw_vals = np.asarray(values)
+            encoded = _encode_categories(raw_vals, categories)
+            valid_codes = np.sort(np.unique(encoded[~np.isnan(encoded)]))
+            if samples is not None and len(valid_codes) > samples:
+                pick = np.unique(
+                    np.linspace(0, len(valid_codes) - 1, num=samples, dtype=int)
+                )
+                valid_codes = valid_codes[pick]
+            res_cat: List[Tuple[Any, float]] = []
+            if not exclude_missing:
+                res_cat.append(
+                    (
+                        None,
+                        self.booster.value_partial_dependence(
+                            feature=feature_idx, value=self.missing
+                        ),
+                    )
+                )
+            for code in valid_codes:
+                cat_label = categories[int(round(code)) - 1]
+                pd_val = self.booster.value_partial_dependence(
+                    feature=feature_idx, value=float(code)
+                )
+                res_cat.append((cat_label, pd_val))
+            return np.array(res_cat, dtype=object)
+
         min_p, max_p = percentile_bounds
-        values = values[~(np.isnan(values) | (values == self.missing))]
+        raw_arr = np.asarray(values)
+        miss_mask = _detect_missing_mask(raw_arr)
+        num_vals = raw_arr[~miss_mask].astype(float)
+        if not np.isnan(self.missing):
+            num_vals = num_vals[num_vals != self.missing]
         if samples is None:
-            search_values = np.sort(np.unique(values))
+            search_values = np.sort(np.unique(num_vals))
         else:
             # Exclude missing from this calculation.
-            search_values = np.quantile(values, np.linspace(min_p, max_p, num=samples))
+            search_values = np.quantile(
+                num_vals, np.linspace(min_p, max_p, num=samples)
+            )
 
         # Add missing back, if they wanted it...
         if not exclude_missing:
@@ -1401,7 +1464,12 @@ class PerpetualBooster:
         res = []
         for v in search_values:
             res.append(
-                (v, self.booster.value_partial_dependence(feature=feature_idx, value=v))
+                (
+                    v,
+                    self.booster.value_partial_dependence(
+                        feature=feature_idx, value=float(v)
+                    ),
+                )
             )
         return np.array(res)
 
@@ -1507,11 +1575,16 @@ class PerpetualBooster:
                 # pandas dataframe was used for fitting, in this case
                 # get back the original monotonicity map, with the
                 # feature names as keys.
-                if m == "feature_names_in_" and c.feature_names_in_[0] != "0":
-                    if c.monotone_constraints is not None:
+                if (
+                    m == "feature_names_in_"
+                    and c.feature_names_in_
+                    and c.feature_names_in_[0] != "0"
+                ):
+                    if c.monotone_constraints:
                         c.monotone_constraints = {
                             ft: c.monotone_constraints[i]
                             for i, ft in enumerate(c.feature_names_in_)
+                            if i in c.monotone_constraints
                         }
             except KeyError:
                 pass
@@ -1597,11 +1670,16 @@ class PerpetualBooster:
                 if m == "classes_" and isinstance(m_, list):
                     m_ = np.array(m_)
                 setattr(c, m, m_)
-                if m == "feature_names_in_" and c.feature_names_in_[0] != "0":
-                    if c.monotone_constraints is not None:
+                if (
+                    m == "feature_names_in_"
+                    and c.feature_names_in_
+                    and c.feature_names_in_[0] != "0"
+                ):
+                    if c.monotone_constraints:
                         c.monotone_constraints = {
                             ft: c.monotone_constraints[i]
                             for i, ft in enumerate(c.feature_names_in_)
+                            if i in c.monotone_constraints
                         }
             except KeyError:
                 pass
@@ -1935,15 +2013,25 @@ class PerpetualBooster:
             "version": [3, 1, 3],  # Use a reasonably recent version
         }
 
-        # Fill feature names if available
-        if hasattr(self, "feature_names_in_"):
-            xgb_json["learner"]["feature_names"] = self.feature_names_in_
-            xgb_json["learner"]["feature_types"] = ["float"] * self.n_features_
+        # Fill feature names & types
+        if getattr(self, "feature_names_in_", None):
+            xgb_json["learner"]["feature_names"] = list(self.feature_names_in_)
         else:
             xgb_json["learner"]["feature_names"] = [
                 f"f{i}" for i in range(self.n_features_)
             ]
-            xgb_json["learner"]["feature_types"] = ["float"] * self.n_features_
+        cat_idx_set: Set[int] = set()
+        if isinstance(self.categorical_features, (set, list, tuple)):
+            cat_idx_set.update(
+                i for i in self.categorical_features if isinstance(i, int)
+            )
+        if self.cat_mapping and getattr(self, "feature_names_in_", None):
+            for idx_f, fname in enumerate(self.feature_names_in_):
+                if fname in self.cat_mapping:
+                    cat_idx_set.add(idx_f)
+        xgb_json["learner"]["feature_types"] = [
+            "c" if i in cat_idx_set else "float" for i in range(self.n_features_)
+        ]
 
         # Objective and Base Score Handling
         if is_multi:
@@ -2136,47 +2224,35 @@ class PerpetualBooster:
                 split_conditions[idx] = node["split_value"]
 
                 # Missing handling
-                # If missing_node goes left
-                if node["missing_node"] == left_id:
+                missing_id = node["missing_node"]
+                if missing_id not in (left_id, right_id):
+                    raise NotImplementedError(
+                        "XGBoost export does not support ternary missing branches "
+                        "(create_missing_branch=True) where missing_node is distinct "
+                        "from left_child and right_child. Use save_as_onnx instead."
+                    )
+                if missing_id == left_id:
                     default_left[idx] = 1
                 else:
                     default_left[idx] = 0
 
-                if (
-                    "left_cats" in node
-                    and node["left_cats"] is not None
-                    and len(node["left_cats"]) > 0
-                ):
-                    # It's a categorical split
-                    cats = node["left_cats"]
-                    # XGBoost uses split_type=1 for categorical?
-                    # Or just presence in categories_nodes?
-                    # Docs say: split_type [default=0]: 0=numerical, 1=categorical
+                if node.get("left_cats") is not None:
+                    cat_ints = _decode_left_cats(node["left_cats"])
                     split_type[idx] = 1
+                    # Avoid f64::MAX overflowing 32-bit float in XGBoost JSON parser
+                    split_conditions[idx] = 0.0
+                    # In XGBoost's JSON tree schema, categories in `categories` route
+                    # to `right_children` and all other categories route to `left_children`.
+                    # Swap children and invert `default_left` so Perpetual's `left_cats`
+                    # route to `left_child` and complement/unseen categories route to `right_child`.
+                    left_children[idx] = right_idx
+                    right_children[idx] = left_idx
+                    default_left[idx] = 0 if missing_id == left_id else 1
 
-                    # Update categorical arrays
                     categories_nodes.append(idx)
-                    categories_sizes.append(len(cats))
-                    # Segment is start index.
-                    # If this is the first one, 0. Else prev_segment + prev_size?
-                    # Actually valid XGBoost format usually has segments as exclusive scan.
-                    # [0, len0, len0+len1, ...]
-                    # Wait, segments length should be same as nodes?
-                    # Let's check logic:
-                    # segments[i] points to start of cats for node i (in categories_nodes)
-
-                    next_segment = (
-                        (categories_segments[-1] + categories_sizes[-2])
-                        if categories_segments
-                        else 0
-                    )
-                    categories_segments.append(next_segment)
-
-                    categories.extend(sorted(cats))
-
-                    # split_condition for categorical is usually NaN or special?
-                    # XGBoost JSON parser might ignore it if type is categorical
-                    # But often it is set to something.
+                    categories_segments.append(len(categories))
+                    categories_sizes.append(len(cat_ints))
+                    categories.extend(cat_ints)
 
         return {
             "base_weights": base_weights,
@@ -2291,16 +2367,34 @@ class PerpetualBooster:
                 node_id_to_idx = {}
                 for i, k in enumerate(node_keys):
                     node_id_to_idx[int(k)] = i
+                next_synth_id = len(node_keys)
+
+                def _emit_branch(
+                    onnx_nid: int,
+                    f_idx: int,
+                    mode: str,
+                    val: float,
+                    true_nid: int,
+                    false_nid: int,
+                    miss_true: int,
+                ):
+                    nodes_treeids.append(global_tree_idx)
+                    nodes_nodeids.append(onnx_nid)
+                    nodes_featureids.append(f_idx)
+                    nodes_values.append(val)
+                    nodes_modes.append(mode)
+                    nodes_truenodeids.append(true_nid)
+                    nodes_falsenodeids.append(false_nid)
+                    nodes_missing_value_tracks_true.append(miss_true)
 
                 for k in node_keys:
                     node_dict = nodes_dict[k]
                     nid = int(node_dict["num"])
                     idx_for_onnx = node_id_to_idx[nid]
 
-                    nodes_treeids.append(global_tree_idx)
-                    nodes_nodeids.append(idx_for_onnx)
-
                     if node_dict["is_leaf"]:
+                        nodes_treeids.append(global_tree_idx)
+                        nodes_nodeids.append(idx_for_onnx)
                         nodes_modes.append("LEAF")
                         nodes_featureids.append(0)
                         nodes_values.append(0.0)
@@ -2313,7 +2407,6 @@ class PerpetualBooster:
                         target_ids.append(b_idx if is_multi else 0)
                         target_weights.append(float(node_dict["weight_value"]))
                     else:
-                        nodes_modes.append("BRANCH_LT")
                         feat_val = node_dict["split_feature"]
                         f_idx = 0
                         if isinstance(feat_val, int):
@@ -2323,20 +2416,92 @@ class PerpetualBooster:
                         elif isinstance(feat_val, str) and feat_val.isdigit():
                             f_idx = int(feat_val)
 
-                        nodes_featureids.append(f_idx)
-                        nodes_values.append(float(node_dict["split_value"]))
+                        left_onnx = node_id_to_idx[int(node_dict["left_child"])]
+                        right_onnx = node_id_to_idx[int(node_dict["right_child"])]
+                        miss_onnx = node_id_to_idx[int(node_dict["missing_node"])]
+                        is_ternary = miss_onnx not in (left_onnx, right_onnx)
 
-                        tracks_true = 0
-                        if node_dict["missing_node"] == node_dict["left_child"]:
-                            tracks_true = 1
-                        nodes_missing_value_tracks_true.append(tracks_true)
+                        has_cats = (
+                            "left_cats" in node_dict
+                            and node_dict["left_cats"] is not None
+                            and len(node_dict["left_cats"]) > 0
+                        )
 
-                        nodes_truenodeids.append(
-                            node_id_to_idx[int(node_dict["left_child"])]
-                        )
-                        nodes_falsenodeids.append(
-                            node_id_to_idx[int(node_dict["right_child"])]
-                        )
+                        if not has_cats and not is_ternary:
+                            tracks_true = 1 if miss_onnx == left_onnx else 0
+                            _emit_branch(
+                                idx_for_onnx,
+                                f_idx,
+                                "BRANCH_LT",
+                                float(node_dict["split_value"]),
+                                left_onnx,
+                                right_onnx,
+                                tracks_true,
+                            )
+                        elif not has_cats and is_ternary:
+                            # Guard node: `x < -inf` is false for every non-NaN IEEE float,
+                            # while `missing_value_tracks_true=1` routes NaN directly to `miss_onnx`.
+                            split_nid = next_synth_id
+                            next_synth_id += 1
+                            _emit_branch(
+                                idx_for_onnx,
+                                f_idx,
+                                "BRANCH_LT",
+                                float("-inf"),
+                                miss_onnx,
+                                split_nid,
+                                1,
+                            )
+                            _emit_branch(
+                                split_nid,
+                                f_idx,
+                                "BRANCH_LT",
+                                float(node_dict["split_value"]),
+                                left_onnx,
+                                right_onnx,
+                                0,
+                            )
+                        else:
+                            # Categorical bitset split: route NaN via `-inf` guard, then chain BRANCH_EQ
+                            cat_ints = _decode_left_cats(node_dict["left_cats"])
+                            if not cat_ints:
+                                _emit_branch(
+                                    idx_for_onnx,
+                                    f_idx,
+                                    "BRANCH_LT",
+                                    float("-inf"),
+                                    miss_onnx,
+                                    right_onnx,
+                                    1,
+                                )
+                            else:
+                                first_eq_nid = next_synth_id
+                                next_synth_id += len(cat_ints)
+                                _emit_branch(
+                                    idx_for_onnx,
+                                    f_idx,
+                                    "BRANCH_LT",
+                                    float("-inf"),
+                                    miss_onnx,
+                                    first_eq_nid,
+                                    1,
+                                )
+                                for c_pos, c_val in enumerate(cat_ints):
+                                    cur_nid = first_eq_nid + c_pos
+                                    false_target = (
+                                        first_eq_nid + c_pos + 1
+                                        if c_pos + 1 < len(cat_ints)
+                                        else right_onnx
+                                    )
+                                    _emit_branch(
+                                        cur_nid,
+                                        f_idx,
+                                        "BRANCH_EQ",
+                                        float(c_val),
+                                        left_onnx,
+                                        false_target,
+                                        0,
+                                    )
 
                 global_tree_idx += 1
 

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 /// Target `y` should be non-negative.
 pub struct PoissonLoss {}
 
+const EXP_CLAMP_F64: f64 = 30.0;
+const EXP_CLAMP_F32: f32 = 30.0;
+
 impl ObjectiveFunction for PoissonLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
@@ -17,18 +20,23 @@ impl ObjectiveFunction for PoissonLoss {
                 .iter()
                 .zip(yhat)
                 .zip(sample_weight)
-                .map(|((y_, yhat_), w_)| (w_ * (yhat_.exp() - y_ * yhat_)) as f32)
+                .map(|((&y_, &yhat_), &w_)| {
+                    (w_ * (yhat_.clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y_ * yhat_)) as f32
+                })
                 .collect(),
             None => y
                 .iter()
                 .zip(yhat)
-                .map(|(y_, yhat_)| (yhat_.exp() - y_ * yhat_) as f32)
+                .map(|(&y_, &yhat_)| (yhat_.clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y_ * yhat_) as f32)
                 .collect(),
         }
     }
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
         let mean_y = match sample_weight {
             Some(w) => {
                 let mut ytot: f64 = 0.;
@@ -37,7 +45,7 @@ impl ObjectiveFunction for PoissonLoss {
                     ytot += w[i] * y[i];
                     ntot += w[i];
                 }
-                ytot / ntot
+                if ntot <= 0.0 { 0.0 } else { ytot / ntot }
             }
             None => {
                 let ytot = fast_sum(y);
@@ -64,7 +72,7 @@ impl ObjectiveFunction for PoissonLoss {
             Some(w) => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
-                    let yhat_val = yhat[i] as f32;
+                    let yhat_val = (yhat[i] as f32).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32);
                     let w_val = w[i] as f32;
 
                     let exp_yhat = yhat_val.exp();
@@ -76,7 +84,7 @@ impl ObjectiveFunction for PoissonLoss {
             None => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
-                    let yhat_val = yhat[i] as f32;
+                    let yhat_val = (yhat[i] as f32).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32);
 
                     let exp_yhat = yhat_val.exp();
                     g.push(exp_yhat - y_val);
@@ -107,27 +115,26 @@ impl ObjectiveFunction for PoissonLoss {
             Some(w) => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
-                    let yhat_val = yhat[i] as f32;
+                    let yhat_val = (yhat[i] as f32).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32);
                     let w_val = w[i] as f32;
                     let exp_yhat = yhat_val.exp();
 
                     g.push((exp_yhat - y_val) * w_val);
                     h.push(exp_yhat * w_val);
 
-                    // Loss uses f64 for calculations before casting to f32
-                    l.push((w[i] * (yhat[i].exp() - y[i] * yhat[i])) as f32);
+                    l.push((w[i] * (yhat[i].clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y[i] * yhat[i])) as f32);
                 }
             }
             None => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
-                    let yhat_val = yhat[i] as f32;
+                    let yhat_val = (yhat[i] as f32).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32);
                     let exp_yhat = yhat_val.exp();
 
                     g.push(exp_yhat - y_val);
                     h.push(exp_yhat);
 
-                    l.push((yhat[i].exp() - y[i] * yhat[i]) as f32);
+                    l.push((yhat[i].clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y[i] * yhat[i]) as f32);
                 }
             }
         }
@@ -146,28 +153,31 @@ impl ObjectiveFunction for PoissonLoss {
     ) {
         let len = y.len();
         let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
         match sample_weight {
             Some(w) => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
-                    let yhat_val = yhat[i] as f32;
+                    let yhat_val = (yhat[i] as f32).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32);
                     let w_val = w[i] as f32;
                     let exp_yhat = yhat_val.exp();
 
                     grad[i] = (exp_yhat - y_val) * w_val;
                     h[i] = exp_yhat * w_val;
-                    loss[i] = (w[i] * (yhat[i].exp() - y[i] * yhat[i])) as f32;
+                    loss[i] = (w[i] * (yhat[i].clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y[i] * yhat[i])) as f32;
                 }
             }
             None => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
-                    let yhat_val = yhat[i] as f32;
+                    let yhat_val = (yhat[i] as f32).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32);
                     let exp_yhat = yhat_val.exp();
 
                     grad[i] = exp_yhat - y_val;
                     h[i] = exp_yhat;
-                    loss[i] = (yhat[i].exp() - y[i] * yhat[i]) as f32;
+                    loss[i] = (yhat[i].clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y[i] * yhat[i]) as f32;
                 }
             }
         }
@@ -181,7 +191,7 @@ impl ObjectiveFunction for PoissonLoss {
 impl PoissonLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        let l = yhat.exp() - y * yhat;
+        let l = yhat.clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() - y * yhat;
         match sample_weight {
             Some(w) => (l * w) as f32,
             None => l as f32,

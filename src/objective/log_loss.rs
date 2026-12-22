@@ -34,7 +34,10 @@ impl ObjectiveFunction for LogLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
-        match sample_weight {
+        if y.is_empty() {
+            return 0.0;
+        }
+        let (ytot, ntot) = match sample_weight {
             Some(sample_weight) => {
                 let mut ytot: f64 = 0.;
                 let mut ntot: f64 = 0.;
@@ -42,14 +45,16 @@ impl ObjectiveFunction for LogLoss {
                     ytot += sample_weight[i] * y[i];
                     ntot += sample_weight[i];
                 }
-                f64::ln(ytot / (ntot - ytot))
+                (ytot, ntot)
             }
-            None => {
-                let ytot = fast_sum(y);
-                let ntot = y.len() as f64;
-                f64::ln(ytot / (ntot - ytot))
-            }
+            None => (fast_sum(y), y.len() as f64),
+        };
+        if ntot <= 0.0 {
+            return 0.0;
         }
+        let eps = 1e-7 * ntot;
+        let y_clamped = ytot.clamp(eps, ntot - eps);
+        f64::ln(y_clamped / (ntot - y_clamped))
     }
 
     #[inline]

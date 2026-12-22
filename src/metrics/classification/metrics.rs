@@ -65,6 +65,9 @@ fn trapezoid_area(x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
 }
 
 pub fn roc_auc_score(y: &[f64], yhat: &[f64], sample_weight: &[f64]) -> f64 {
+    if y.is_empty() {
+        return f64::NAN;
+    }
     let mut indices = (0..y.len()).collect::<Vec<_>>();
     indices.sort_unstable_by(|&a, &b| yhat[b].total_cmp(&yhat[a]));
     let mut auc: f64 = 0.0;

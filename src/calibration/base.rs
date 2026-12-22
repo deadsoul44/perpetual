@@ -4,6 +4,21 @@ use crate::objective::Objective;
 use crate::{ColumnarMatrix, Matrix, PerpetualBooster};
 use std::collections::HashMap;
 
+/// Compute the exact finite-sample split-conformal quantile (Romano et al., 2019):
+/// the `ceil((m + 1) * (1 - alpha))`-th smallest finite non-conformity score (1-indexed),
+/// clamped to the empirical maximum when `m < 1 / alpha - 1`.
+pub(crate) fn conformal_quantile(scores: &[f64], alpha: f64) -> f64 {
+    let mut valid: Vec<f64> = scores.iter().copied().filter(|s| s.is_finite()).collect();
+    if valid.is_empty() {
+        return 0.0;
+    }
+    let m = valid.len();
+    let k_1based = (((m + 1) as f64) * (1.0 - alpha).clamp(0.0, 1.0)).ceil() as usize;
+    let idx = k_1based.saturating_sub(1).min(m - 1);
+    let (_, &mut q, _) = valid.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    q
+}
+
 impl PerpetualBooster {
     /// Calculate calibration scores for the given data based on the configured calibration method.
     ///
@@ -85,10 +100,14 @@ impl PerpetualBooster {
     pub fn predict_fold_weights(&self, data: &Matrix<f64>, parallel: bool) -> Vec<[f64; 5]> {
         let n_samples = data.rows;
         let mut results = vec![[self.base_score; 5]; n_samples];
+        let par = self.should_parallelize(parallel);
 
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights(data, parallel, &self.cfg.missing);
+        for tree in self.get_prediction_trees() {
+            let tree_weights = tree.predict_weights(data, par, &self.cfg.missing);
             for (i, row_weights) in tree_weights.iter().enumerate() {
+                // Accumulate per-tree order statistics `w_{t,(k)}` across the ensemble so
+                // GRP / MinMax estimate smooth heteroscedastic quantile spreads (`sum_t sigma_t(x)`)
+                // rather than noisy 5-draw sample spacings.
                 let mut sorted_weights = *row_weights;
                 sorted_weights.sort_by(|a, b| a.total_cmp(b));
                 for k in 0..5 {
@@ -116,9 +135,10 @@ impl PerpetualBooster {
     pub fn predict_fold_weights_columnar(&self, data: &ColumnarMatrix<f64>, parallel: bool) -> Vec<[f64; 5]> {
         let n_samples = data.index.len();
         let mut results = vec![[self.base_score; 5]; n_samples];
+        let par = self.should_parallelize(parallel);
 
-        for tree in &self.trees {
-            let tree_weights = tree.predict_weights_columnar(data, parallel, &self.cfg.missing);
+        for tree in self.get_prediction_trees() {
+            let tree_weights = tree.predict_weights_columnar(data, par, &self.cfg.missing);
             for (i, row_weights) in tree_weights.iter().enumerate() {
                 let mut sorted_weights = *row_weights;
                 sorted_weights.sort_by(|a, b| a.total_cmp(b));
@@ -159,6 +179,8 @@ impl PerpetualBooster {
                 "false".to_string(),
             ));
         }
+        self.cal_models.clear();
+        self.cal_params.clear();
         if matches!(self.cfg.objective, Objective::LogLoss) {
             return self.calibrate_classification(method, data_cal);
         }
@@ -189,6 +211,8 @@ impl PerpetualBooster {
                 "false".to_string(),
             ));
         }
+        self.cal_models.clear();
+        self.cal_params.clear();
         if matches!(self.cfg.objective, Objective::LogLoss) {
             return self.calibrate_classification_columnar(method, data_cal);
         }

@@ -19,6 +19,53 @@ pub fn chi2_contingency_2x2(a: f64, b: f64, c: f64, d: f64) -> f64 {
     }
 }
 
+/// Calculate Pearson's Chi-squared contingency statistic for a `2 x K` table
+/// (`train_counts` vs `new_counts`), ignoring any column where both rows are zero.
+pub fn chi2_contingency_2xk(train_counts: &[f64], new_counts: &[f64]) -> (f64, f64) {
+    debug_assert_eq!(train_counts.len(), new_counts.len());
+    let row_train: f64 = train_counts.iter().sum();
+    let row_new: f64 = new_counts.iter().sum();
+    let n = row_train + row_new;
+    if row_train <= 0.0 || row_new <= 0.0 || n <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut active_cols = 0usize;
+    let mut chi2 = 0.0f64;
+    for (&tr, &nw) in train_counts.iter().zip(new_counts.iter()) {
+        let col_tot = tr + nw;
+        if col_tot <= 0.0 {
+            continue;
+        }
+        active_cols += 1;
+        let exp_tr = row_train * col_tot / n;
+        let exp_nw = row_new * col_tot / n;
+        if exp_tr > 0.0 {
+            let d = tr - exp_tr;
+            chi2 += (d * d) / exp_tr;
+        }
+        if exp_nw > 0.0 {
+            let d = nw - exp_nw;
+            chi2 += (d * d) / exp_nw;
+        }
+    }
+    if active_cols < 2 {
+        return (0.0, n);
+    }
+    (chi2, n)
+}
+
+/// Cramér's V for a `2 x K` contingency table (`sqrt(chi2 / n)` since `min(2-1, K-1) = 1`),
+/// normalized to `[0, 1]` so drift scores are invariant to evaluation batch size.
+#[inline]
+pub fn cramers_v_2xk(train_counts: &[f64], new_counts: &[f64]) -> f64 {
+    let (chi2, n) = chi2_contingency_2xk(train_counts, new_counts);
+    if n <= 0.0 || chi2 <= 0.0 || !chi2.is_finite() {
+        0.0
+    } else {
+        (chi2 / n).sqrt().min(1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

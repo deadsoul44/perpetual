@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 /// Target `y` should be strictly positive.
 pub struct GammaLoss {}
 
+const EXP_CLAMP_F64: f64 = 30.0;
+const EXP_CLAMP_F32: f32 = 30.0;
+const MIN_HESS: f32 = 1e-8;
+
 impl ObjectiveFunction for GammaLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
@@ -17,18 +21,23 @@ impl ObjectiveFunction for GammaLoss {
                 .iter()
                 .zip(yhat)
                 .zip(sample_weight)
-                .map(|((y_, yhat_), w_)| (w_ * (y_ * (-*yhat_).exp() + *yhat_)) as f32)
+                .map(|((&y_, &yhat_), &w_)| {
+                    (w_ * (y_ * (-yhat_).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat_)) as f32
+                })
                 .collect(),
             None => y
                 .iter()
                 .zip(yhat)
-                .map(|(y_, yhat_)| (y_ * (-*yhat_).exp() + *yhat_) as f32)
+                .map(|(&y_, &yhat_)| (y_ * (-yhat_).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat_) as f32)
                 .collect(),
         }
     }
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
         let mean_y = match sample_weight {
             Some(w) => {
                 let mut ytot: f64 = 0.;
@@ -37,7 +46,7 @@ impl ObjectiveFunction for GammaLoss {
                     ytot += w[i] * y[i];
                     ntot += w[i];
                 }
-                ytot / ntot
+                if ntot <= 0.0 { 0.0 } else { ytot / ntot }
             }
             None => {
                 let ytot = fast_sum(y);
@@ -67,9 +76,9 @@ impl ObjectiveFunction for GammaLoss {
                     let yhat_val = yhat[i] as f32;
                     let w_val = w[i] as f32;
 
-                    let exp_neg_yhat = (-yhat_val).exp();
+                    let exp_neg_yhat = (-yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
                     g.push((1.0 - y_val * exp_neg_yhat) * w_val);
-                    h.push(y_val * exp_neg_yhat * w_val);
+                    h.push((y_val * exp_neg_yhat).max(MIN_HESS) * w_val);
                 }
                 (g, Some(h))
             }
@@ -78,9 +87,9 @@ impl ObjectiveFunction for GammaLoss {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
 
-                    let exp_neg_yhat = (-yhat_val).exp();
+                    let exp_neg_yhat = (-yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
                     g.push(1.0 - y_val * exp_neg_yhat);
-                    h.push(y_val * exp_neg_yhat);
+                    h.push((y_val * exp_neg_yhat).max(MIN_HESS));
                 }
                 (g, Some(h))
             }
@@ -109,24 +118,24 @@ impl ObjectiveFunction for GammaLoss {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
                     let w_val = w[i] as f32;
-                    let exp_neg_yhat = (-yhat_val).exp();
+                    let exp_neg_yhat = (-yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
 
                     g.push((1.0 - y_val * exp_neg_yhat) * w_val);
-                    h.push(y_val * exp_neg_yhat * w_val);
+                    h.push((y_val * exp_neg_yhat).max(MIN_HESS) * w_val);
 
-                    l.push((w[i] * (y[i] * (-yhat[i]).exp() + yhat[i])) as f32);
+                    l.push((w[i] * (y[i] * (-yhat[i]).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat[i])) as f32);
                 }
             }
             None => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
-                    let exp_neg_yhat = (-yhat_val).exp();
+                    let exp_neg_yhat = (-yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
 
                     g.push(1.0 - y_val * exp_neg_yhat);
-                    h.push(y_val * exp_neg_yhat);
+                    h.push((y_val * exp_neg_yhat).max(MIN_HESS));
 
-                    l.push((y[i] * (-yhat[i]).exp() + yhat[i]) as f32);
+                    l.push((y[i] * (-yhat[i]).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat[i]) as f32);
                 }
             }
         }
@@ -145,28 +154,31 @@ impl ObjectiveFunction for GammaLoss {
     ) {
         let len = y.len();
         let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
         match sample_weight {
             Some(w) => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
                     let w_val = w[i] as f32;
-                    let exp_neg_yhat = (-yhat_val).exp();
+                    let exp_neg_yhat = (-yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
 
                     grad[i] = (1.0 - y_val * exp_neg_yhat) * w_val;
-                    h[i] = y_val * exp_neg_yhat * w_val;
-                    loss[i] = (w[i] * (y[i] * (-yhat[i]).exp() + yhat[i])) as f32;
+                    h[i] = (y_val * exp_neg_yhat).max(MIN_HESS) * w_val;
+                    loss[i] = (w[i] * (y[i] * (-yhat[i]).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat[i])) as f32;
                 }
             }
             None => {
                 for i in 0..len {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
-                    let exp_neg_yhat = (-yhat_val).exp();
+                    let exp_neg_yhat = (-yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
 
                     grad[i] = 1.0 - y_val * exp_neg_yhat;
-                    h[i] = y_val * exp_neg_yhat;
-                    loss[i] = (y[i] * (-yhat[i]).exp() + yhat[i]) as f32;
+                    h[i] = (y_val * exp_neg_yhat).max(MIN_HESS);
+                    loss[i] = (y[i] * (-yhat[i]).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat[i]) as f32;
                 }
             }
         }
@@ -180,7 +192,7 @@ impl ObjectiveFunction for GammaLoss {
 impl GammaLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        let l = y * (-yhat).exp() + yhat;
+        let l = y * (-yhat).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() + yhat;
         match sample_weight {
             Some(w) => (l * w) as f32,
             None => l as f32,

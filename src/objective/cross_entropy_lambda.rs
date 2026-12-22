@@ -9,6 +9,53 @@ use serde::{Deserialize, Serialize};
 /// directly into the independent-events probability bounds: `z = 1 - (1 - p)^w`.
 pub struct CrossEntropyLambdaLoss {}
 
+#[inline]
+fn stable_ce_loss(y: f64, yhat: f64) -> f64 {
+    yhat.max(0.0) - y * yhat + (-yhat.abs()).exp().ln_1p()
+}
+
+/// Overflow-safe `ln(1 + exp(x))` (`softplus`).
+#[inline]
+fn softplus(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+#[inline]
+fn ce_lambda_loss_elem(y: f64, yhat: f64, w: f64) -> f32 {
+    if (w - 1.0).abs() < f64::EPSILON {
+        return stable_ce_loss(y, yhat) as f32;
+    }
+    // log(1 - p) = -softplus(yhat)
+    let log_1_minus_p = -softplus(yhat);
+    let log_1_minus_z = log_1_minus_p * w;
+    let z = -log_1_minus_z.exp_m1(); // 1 - exp(w * log(1 - p)), accurate near 0
+    if z <= 0.0 || z >= 1.0 || !z.is_finite() {
+        return (stable_ce_loss(y, yhat) * w) as f32;
+    }
+    (-(y * z.ln() + (1.0 - y) * log_1_minus_z)) as f32
+}
+
+#[inline]
+fn ce_lambda_grad_hess_elem(y_val: f64, yhat_val: f64, w_val: f64) -> (f32, f32) {
+    let f_clamped = yhat_val.clamp(-40.0, 40.0);
+    let h_hat = softplus(f_clamped);
+    let z = -(-w_val * h_hat).exp_m1();
+    let enegf = (-f_clamped).exp();
+    let p = 1.0 / (1.0 + enegf);
+    if z <= 1e-15 || z >= 1.0 - 1e-15 || !z.is_finite() {
+        return (((p - y_val) * w_val) as f32, (p * (1.0 - p) * w_val).max(1e-12) as f32);
+    }
+    let ef = f_clamped.exp();
+    let d_intermediate = 1.0 + ef;
+    let g = (1.0 - y_val / z) * w_val * p;
+    let c = 1.0 / (1.0 - z);
+    let a = w_val * ef / (d_intermediate * d_intermediate);
+    let d_prime = c - 1.0;
+    let b = (c / (d_prime * d_prime)) * (1.0 + w_val * ef - c);
+    let h = (a * (1.0 + y_val * b)).max(1e-12);
+    (g as f32, h as f32)
+}
+
 impl ObjectiveFunction for CrossEntropyLambdaLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
@@ -17,34 +64,12 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
                 .iter()
                 .zip(yhat)
                 .zip(sample_weight)
-                .map(|((y_, yhat_), w_)| {
-                    let ep = yhat_.exp();
-                    let e_neg = (-*yhat_).exp();
-                    // h_hat = log(1+e_f) = -log(e_neg / (1 + e_f)) etc
-                    // Mathematically, if p = 1/(1+e_neg), 1-p = 1 / (1+ep)
-                    // Then z = 1 - (1-p)^w
-                    let log_1_minus_p = -(1.0 + ep).ln(); // since 1-p = 1/(1+ep)
-                    let z = 1.0 - (log_1_minus_p * *w_).exp();
-
-                    // If z == 0, fallback to standard log loss
-                    if z <= 0.0 || z >= 1.0 {
-                        let p = 1.0 / (1.0 + e_neg);
-                        return (-(*y_ * p.ln() + (1.0 - *y_) * (1.0 - p).ln()) * *w_) as f32;
-                    }
-
-                    // Loss = -(y * ln(z) + (1-y) * ln(1-z)) ... weighted differently by design
-                    let l = -(*y_ * z.ln() + (1.0 - *y_) * (1.0 - z).ln());
-                    l as f32
-                })
+                .map(|((&y_, &yhat_), &w_)| ce_lambda_loss_elem(y_, yhat_, w_))
                 .collect(),
             None => y
                 .iter()
                 .zip(yhat)
-                .map(|(y_, yhat_)| {
-                    // With no weights, CrossEntropyLambda defaults exactly to standard cross entropy
-                    let p = 1.0 / (1.0 + (-*yhat_).exp());
-                    -(*y_ * p.ln() + (1.0 - *y_) * (1.0 - p).ln()) as f32
-                })
+                .map(|(&y_, &yhat_)| stable_ce_loss(y_, yhat_) as f32)
                 .collect(),
         }
     }
@@ -64,36 +89,9 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
         match sample_weight {
             Some(weights) => {
                 for i in 0..len {
-                    let y_val = y[i];
-                    let yhat_val = yhat[i];
-                    let w_val = weights[i];
-
-                    let ef = yhat_val.exp();
-                    let enegf = (-yhat_val).exp();
-                    let d_intermediate = 1.0 + ef;
-                    let h_hat = d_intermediate.ln();
-
-                    let exp_neg_whhat = (-w_val * h_hat).exp();
-                    let z = 1.0 - exp_neg_whhat;
-
-                    if z <= 0.0 || z >= 1.0 {
-                        // fallback to standard grad matching LightGBM limits
-                        let p = 1.0 / (1.0 + enegf);
-                        g.push(((p - y_val) * w_val) as f32);
-                        h.push((p * (1.0 - p) * w_val) as f32);
-                        continue;
-                    }
-
-                    // g = (1 - y/z) * w * sigmoid(f)
-                    let p = 1.0 / (1.0 + enegf);
-                    g.push(((1.0 - y_val / z) * w_val * p) as f32);
-
-                    // h = a * (1 + y * b)
-                    let c = 1.0 / (1.0 - z);
-                    let a = w_val * ef / (d_intermediate * d_intermediate);
-                    let d_prime = c - 1.0;
-                    let b = (c / (d_prime * d_prime)) * (1.0 + w_val * ef - c);
-                    h.push((a * (1.0 + y_val * b)) as f32);
+                    let (gi, hi) = ce_lambda_grad_hess_elem(y[i], yhat[i], weights[i]);
+                    g.push(gi);
+                    h.push(hi);
                 }
                 (g, Some(h))
             }
@@ -101,7 +99,6 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
                 for i in 0..len {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
-
                     let p = 1.0 / (1.0 + (-yhat_val).exp());
                     g.push(p - y_val);
                     h.push(p * (1.0 - p));
@@ -113,6 +110,9 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
         let mean_y = match sample_weight {
             Some(w) => {
                 let mut ytot: f64 = 0.;
@@ -121,7 +121,7 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
                     ytot += w[i] * y[i];
                     ntot += w[i];
                 }
-                ytot / ntot
+                if ntot <= 0.0 { 0.5 } else { ytot / ntot }
             }
             None => {
                 let ytot = fast_sum(y);
@@ -129,17 +129,64 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
                 ytot / ntot
             }
         };
-        if mean_y <= 0.0 {
-            f64::NEG_INFINITY
-        } else if mean_y >= 1.0 {
-            f64::INFINITY
-        } else {
-            (mean_y / (1.0 - mean_y)).ln()
-        }
+        let p = mean_y.clamp(1e-7, 1.0 - 1e-7);
+        (p / (1.0 - p)).ln()
     }
 
     fn default_metric(&self) -> Metric {
         Metric::LogLoss
+    }
+
+    fn gradient_and_loss(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
+        let len = y.len();
+        let mut grad = vec![0.0; len];
+        let mut hess = Some(vec![0.0; len]);
+        let mut loss = vec![0.0; len];
+        self.gradient_and_loss_into(y, yhat, sample_weight, group, &mut grad, &mut hess, &mut loss);
+        (grad, hess, loss)
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let len = y.len();
+        let h = hess.get_or_insert_with(|| vec![0.0; len]);
+        if h.len() != len {
+            h.resize(len, 0.0);
+        }
+        match sample_weight {
+            Some(weights) => {
+                for i in 0..len {
+                    let (gi, hi) = ce_lambda_grad_hess_elem(y[i], yhat[i], weights[i]);
+                    grad[i] = gi;
+                    h[i] = hi;
+                    loss[i] = ce_lambda_loss_elem(y[i], yhat[i], weights[i]);
+                }
+            }
+            None => {
+                for i in 0..len {
+                    let y_val = y[i] as f32;
+                    let yhat_val = yhat[i] as f32;
+                    let p = 1.0_f32 / (1.0 + (-yhat_val).exp());
+                    grad[i] = p - y_val;
+                    h[i] = p * (1.0 - p);
+                    loss[i] = stable_ce_loss(y[i], yhat[i]) as f32;
+                }
+            }
+        }
     }
 
     fn requires_batch_evaluation(&self) -> bool {
@@ -150,23 +197,10 @@ impl ObjectiveFunction for CrossEntropyLambdaLoss {
 impl CrossEntropyLambdaLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        let w = sample_weight.unwrap_or(1.0);
-        if w == 1.0 {
-            let p = 1.0 / (1.0 + (-yhat).exp());
-            return -(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) as f32;
+        match sample_weight {
+            Some(w) => ce_lambda_loss_elem(y, yhat, w),
+            None => stable_ce_loss(y, yhat) as f32,
         }
-
-        let ep = yhat.exp();
-        let e_neg = (-yhat).exp();
-        let log_1_minus_p = -(1.0 + ep).ln();
-        let z = 1.0 - (log_1_minus_p * w).exp();
-
-        if z <= 0.0 || z >= 1.0 {
-            let p = 1.0 / (1.0 + e_neg);
-            return (-(y * p.ln() + (1.0 - y) * (1.0 - p).ln()) * w) as f32;
-        }
-
-        -(y * z.ln() + (1.0 - y) * (1.0 - z).ln()) as f32
     }
 }
 

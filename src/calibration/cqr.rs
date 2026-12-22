@@ -5,8 +5,9 @@
 //! using a calibration score calculated on a held-out set.
 //!
 //! This implementation follows the CQR procedure to ensure marginal coverage.
+use crate::calibration::base::conformal_quantile;
 use crate::objective::Objective;
-use crate::{ColumnarMatrix, Matrix, PerpetualBooster, errors::PerpetualError, utils::percentiles};
+use crate::{ColumnarMatrix, Matrix, PerpetualBooster, errors::PerpetualError};
 use std::collections::HashMap;
 
 /// Calibration data: `(features, targets, alpha_values)`.
@@ -67,8 +68,19 @@ impl PerpetualBooster {
         group: Option<&[u64]>,
         data_cal: CalData,
     ) -> Result<(), PerpetualError> {
-        self.cfg.calibration_method = crate::booster::config::CalibrationMethod::Conformal;
         let (x_cal, y_cal, alpha) = data_cal;
+        for &alpha_ in alpha {
+            if !alpha_.is_finite() || alpha_ <= 0.0 || alpha_ >= 1.0 {
+                return Err(PerpetualError::InvalidParameter(
+                    "alpha".to_string(),
+                    "0.0 < alpha < 1.0".to_string(),
+                    alpha_.to_string(),
+                ));
+            }
+        }
+        self.cal_models.clear();
+        self.cal_params.clear();
+        self.cfg.calibration_method = crate::booster::config::CalibrationMethod::Conformal;
 
         for alpha_ in alpha {
             let mut model_lower = self.make_cqr_quantile_booster(alpha_ / 2.0)?;
@@ -83,8 +95,7 @@ impl PerpetualBooster {
             for i in 0..y_cal.len() {
                 scores.push(f64::max(y_cal_pred_lower[i] - y_cal[i], y_cal[i] - y_cal_pred_upper[i]));
             }
-            let perc = ((1.0 - *alpha_) * (1.0 + 1.0 / (scores.len() as f64))).min(1.0);
-            let score = percentiles(&scores, &vec![1.0; scores.len()], &[perc])[0];
+            let score = conformal_quantile(&scores, *alpha_);
             self.cal_models
                 .insert(alpha_.to_string(), [(model_lower, -score), (model_upper, score)]);
         }
@@ -100,8 +111,19 @@ impl PerpetualBooster {
         group: Option<&[u64]>,
         data_cal: CalDataColumnar,
     ) -> Result<(), PerpetualError> {
-        self.cfg.calibration_method = crate::booster::config::CalibrationMethod::Conformal;
         let (x_cal, y_cal, alpha) = data_cal;
+        for &alpha_ in alpha {
+            if !alpha_.is_finite() || alpha_ <= 0.0 || alpha_ >= 1.0 {
+                return Err(PerpetualError::InvalidParameter(
+                    "alpha".to_string(),
+                    "0.0 < alpha < 1.0".to_string(),
+                    alpha_.to_string(),
+                ));
+            }
+        }
+        self.cal_models.clear();
+        self.cal_params.clear();
+        self.cfg.calibration_method = crate::booster::config::CalibrationMethod::Conformal;
 
         for alpha_ in alpha {
             let mut model_lower = self.make_cqr_quantile_booster(alpha_ / 2.0)?;
@@ -116,8 +138,7 @@ impl PerpetualBooster {
             for i in 0..y_cal.len() {
                 scores.push(f64::max(y_cal_pred_lower[i] - y_cal[i], y_cal[i] - y_cal_pred_upper[i]));
             }
-            let perc = ((1.0 - *alpha_) * (1.0 + 1.0 / (scores.len() as f64))).min(1.0);
-            let score = percentiles(&scores, &vec![1.0; scores.len()], &[perc])[0];
+            let score = conformal_quantile(&scores, *alpha_);
             self.cal_models
                 .insert(alpha_.to_string(), [(model_lower, -score), (model_upper, score)]);
         }

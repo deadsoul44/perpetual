@@ -23,6 +23,9 @@ perpetual(
   timeout = NULL,
   memory_limit = NULL,
   seed = NULL,
+  calibration_method = NULL,
+  save_node_stats = NULL,
+  categorical_features = NULL,
   ...
 )
 }
@@ -62,6 +65,12 @@ perpetual(
 \item{memory_limit}{Numeric.}
 
 \item{seed}{Integer seed for reproducibility.}
+
+\item{calibration_method}{String specifying the calibration method for prediction intervals. Options: "WeightVariance", "MinMax", "GRP", "Conformal".}
+
+\item{save_node_stats}{Boolean. Whether to save node statistics (required for some calibration methods and importance types).}
+
+\item{categorical_features}{Optional integer vector (0-based or 1-based via `categorical_features`) or column names of categorical features. Factor/character columns in a `data.frame` are detected automatically.}
 
 \item{...}{Additional arguments.}
 }

@@ -103,6 +103,7 @@ impl IVBooster {
     #[allow(clippy::too_many_arguments)]
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_x: PyReadonlyArray1<f64>,
         x_rows: usize,
         x_cols: usize,
@@ -118,14 +119,11 @@ impl IVBooster {
         let flat_z_slice = flat_z.as_slice()?;
         let z = Matrix::new(flat_z_slice, z_rows, z_cols);
 
-        // Ensure dimensionality logic if needed?
-        // Matrix::new doesn't check length vs rows*cols heavily unless we access it.
-        // But let's trust the python side passed correct dims.
-
         let y_slice = y.as_slice()?;
         let w_slice = w.as_slice()?;
 
-        to_value_error(self.booster.fit(&x, &z, y_slice, w_slice))?;
+        let booster = &mut self.booster;
+        to_value_error(py.detach(|| booster.fit(&x, &z, y_slice, w_slice)))?;
         Ok(())
     }
 
@@ -140,8 +138,15 @@ impl IVBooster {
         let flat_x_slice = flat_x.as_slice()?;
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
         let w_slice = w_counterfactual.as_slice()?;
+        if w_slice.len() != 1 && w_slice.len() != x_rows {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "w_counterfactual must have length 1 or x_rows ({x_rows}), got {}",
+                w_slice.len()
+            )));
+        }
 
-        let preds = self.booster.predict(&x, w_slice);
+        let booster = &self.booster;
+        let preds = py.detach(|| booster.predict(&x, w_slice));
         Ok(preds.into_pyarray(py))
     }
 

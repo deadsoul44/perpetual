@@ -102,11 +102,17 @@ class PerpetualRiskEngine:
                 row_contribs = feature_contribs[i]
 
                 if rejection_direction == "lower":
-                    # Lowest values (most negative) drag score DOWN
-                    indices = np.argsort(row_contribs)[:n_codes]
+                    # Only include adverse contributors (< 0) that dragged the score DOWN
+                    sorted_idx = np.argsort(row_contribs)
+                    indices = [idx for idx in sorted_idx if row_contribs[idx] < 0.0][
+                        :n_codes
+                    ]
                 else:
-                    # Highest values (most positive) push score UP
-                    indices = np.argsort(row_contribs)[-n_codes:][::-1]
+                    # Only include adverse contributors (> 0) that pushed the risk score UP
+                    sorted_idx = np.argsort(row_contribs)[::-1]
+                    indices = [idx for idx in sorted_idx if row_contribs[idx] > 0.0][
+                        :n_codes
+                    ]
 
                 for idx in indices:
                     val = row_contribs[idx]

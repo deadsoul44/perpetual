@@ -3,16 +3,16 @@
 //! Contains the [`PerpetualBooster`] struct — the main entry point for
 //! training gradient-boosted tree ensembles with the Perpetual algorithm.
 use crate::bin::Bin;
-use crate::binning::{bin_columnar_matrix, bin_matrix};
+use crate::binning::{BinnedData, bin_columnar_matrix, bin_matrix};
 use crate::booster::config::*;
 use crate::constants::{
-    FREE_MEM_ALLOC_FACTOR, GENERALIZATION_THRESHOLD_RELAXED, ITER_LIMIT, MAX_BUDGET, MIN_COL_AMOUNT,
-    N_NODES_ALLOC_MAX, N_NODES_ALLOC_MIN, STOPPING_ROUNDS,
+    FREE_MEM_ALLOC_FACTOR, GENERALIZATION_THRESHOLD_RELAXED, ITER_LIMIT, MAX_BUDGET, MIN_COL_AMOUNT, N_NODES_ALLOC_MAX,
+    N_NODES_ALLOC_MIN, STOPPING_ROUNDS,
 };
 use crate::constraints::ConstraintMap;
 use crate::data::{ColumnarMatrix, Matrix};
 use crate::errors::PerpetualError;
-use crate::histogram::{HistogramArena, NodeHistogram, update_cuts};
+use crate::histogram::{HistogramArena, NodeHistogram};
 use crate::objective::{Objective, ObjectiveFunction};
 use crate::splitter::{MissingBranchSplitter, MissingImputerSplitter, SplitInfo, SplitInfoSlice, Splitter};
 use crate::tree::core::{Tree, TreeStopper};
@@ -97,7 +97,9 @@ fn current_thread_pool() -> Result<std::sync::Arc<rayon::ThreadPool>, rayon::Thr
 ///   threads are spawned.
 /// - Returns `PerpetualError::ThreadPoolBuildError` instead of panicking if no
 ///   pool can be constructed.
-fn build_thread_pool(num_threads: Option<usize>) -> Result<std::sync::Arc<rayon::ThreadPool>, PerpetualError> {
+pub(crate) fn build_thread_pool(
+    num_threads: Option<usize>,
+) -> Result<std::sync::Arc<rayon::ThreadPool>, PerpetualError> {
     let n_threads = match num_threads {
         Some(n) if n > 0 => n,
         _ => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
@@ -118,6 +120,14 @@ fn build_thread_pool(num_threads: Option<usize>) -> Result<std::sync::Arc<rayon:
 }
 
 type ImportanceFn = fn(&Tree, &mut HashMap<usize, (f32, usize)>);
+
+/// Shared pre-allocated resources reused across the sub-boosters of a
+/// [`crate::MultiOutputBooster`] fit (`ThreadPool`, `BinnedData`, and `HistogramArena`).
+pub(crate) struct SharedFitContext<'a> {
+    pub pool: &'a std::sync::Arc<rayon::ThreadPool>,
+    pub binned_data: &'a BinnedData<f64>,
+    pub arena: &'a mut Option<HistogramArena>,
+}
 
 /// A self-generalizing Gradient Boosting Machine (GBM) with Perpetual Learning.
 ///
@@ -335,11 +345,30 @@ impl PerpetualBooster {
                 self.cfg.max_bin.to_string(),
             ));
         }
+        if let Objective::TweedieLoss { p: Some(p) } = self.cfg.objective
+            && (!p.is_finite() || p <= 1.0 || p >= 2.0)
+        {
+            return Err(PerpetualError::InvalidParameter(
+                "p".to_string(),
+                "a finite variance power strictly between 1.0 and 2.0".to_string(),
+                p.to_string(),
+            ));
+        }
+        if let Objective::QuantileLoss { quantile: Some(q) } = self.cfg.objective
+            && (!q.is_finite() || q <= 0.0 || q >= 1.0)
+        {
+            return Err(PerpetualError::InvalidParameter(
+                "quantile".to_string(),
+                "a finite quantile strictly between 0.0 and 1.0".to_string(),
+                q.to_string(),
+            ));
+        }
         Ok(())
     }
 
-    /// Validate that the targets and sample weights match the number of rows in the data.
-    fn validate_inputs(rows: usize, y: &[f64], sample_weight: Option<&[f64]>) -> Result<(), PerpetualError> {
+    /// Validate that the targets and sample weights match the number of rows in the data
+    /// and satisfy the objective's target domain constraints.
+    fn validate_inputs(&self, rows: usize, y: &[f64], sample_weight: Option<&[f64]>) -> Result<(), PerpetualError> {
         let expected = || format!("{rows} values, one per row of the data");
         if y.len() != rows {
             return Err(PerpetualError::InvalidParameter(
@@ -356,6 +385,36 @@ impl PerpetualBooster {
                 expected(),
                 format!("{} values", w.len()),
             ));
+        }
+        match self.cfg.objective {
+            Objective::PoissonLoss | Objective::TweedieLoss { .. } => {
+                if let Some(&bad) = y.iter().find(|&&yi| !yi.is_finite() || yi < 0.0) {
+                    return Err(PerpetualError::InvalidParameter(
+                        "y".to_string(),
+                        "finite non-negative target values (y >= 0)".to_string(),
+                        bad.to_string(),
+                    ));
+                }
+            }
+            Objective::GammaLoss => {
+                if let Some(&bad) = y.iter().find(|&&yi| !yi.is_finite() || yi <= 0.0) {
+                    return Err(PerpetualError::InvalidParameter(
+                        "y".to_string(),
+                        "finite strictly positive target values (y > 0)".to_string(),
+                        bad.to_string(),
+                    ));
+                }
+            }
+            Objective::SquaredLogLoss => {
+                if let Some(&bad) = y.iter().find(|&&yi| !yi.is_finite() || yi <= -1.0) {
+                    return Err(PerpetualError::InvalidParameter(
+                        "y".to_string(),
+                        "finite target values strictly greater than -1.0 (y > -1)".to_string(),
+                        bad.to_string(),
+                    ));
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -385,6 +444,21 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.fit_with_bins(data, y, sample_weight, group, None)
+    }
+
+    /// Fit reusing already-binned data (e.g. shared across the boosters of a
+    /// [`crate::MultiOutputBooster`]). `prebinned` must have been produced by
+    /// [`bin_matrix`] on `data` with this booster's `max_bin`, `missing`,
+    /// `categorical_features` and the same `sample_weight`.
+    pub(crate) fn fit_with_bins(
+        &mut self,
+        data: &Matrix<f64>,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+        shared: Option<&mut SharedFitContext<'_>>,
+    ) -> Result<(), PerpetualError> {
         let constraints_map = self
             .cfg
             .monotone_constraints
@@ -404,7 +478,7 @@ impl PerpetualBooster {
                 self.cfg.force_children_to_bound_parent,
                 self.cfg.interaction_constraints.clone(),
             );
-            self.fit_trees(data, y, &splitter, sample_weight, group)?;
+            self.fit_trees_impl(data, y, &splitter, sample_weight, group, shared)?;
         } else {
             let splitter = MissingImputerSplitter::new(
                 self.eta,
@@ -412,7 +486,7 @@ impl PerpetualBooster {
                 constraints_map,
                 self.cfg.interaction_constraints.clone(),
             );
-            self.fit_trees(data, y, &splitter, sample_weight, group)?;
+            self.fit_trees_impl(data, y, &splitter, sample_weight, group, shared)?;
         };
 
         Ok(())
@@ -436,6 +510,18 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.fit_columnar_with_bins(data, y, sample_weight, group, None)
+    }
+
+    /// Columnar counterpart of [`Self::fit_with_bins`].
+    pub(crate) fn fit_columnar_with_bins(
+        &mut self,
+        data: &ColumnarMatrix<f64>,
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+        shared: Option<&mut SharedFitContext<'_>>,
+    ) -> Result<(), PerpetualError> {
         let constraints_map = self
             .cfg
             .monotone_constraints
@@ -455,7 +541,7 @@ impl PerpetualBooster {
                 self.cfg.force_children_to_bound_parent,
                 self.cfg.interaction_constraints.clone(),
             );
-            self.fit_trees_columnar(data, y, &splitter, sample_weight, group)?;
+            self.fit_trees_columnar_impl(data, y, &splitter, sample_weight, group, shared)?;
         } else {
             let splitter = MissingImputerSplitter::new(
                 self.eta,
@@ -463,7 +549,7 @@ impl PerpetualBooster {
                 constraints_map,
                 self.cfg.interaction_constraints.clone(),
             );
-            self.fit_trees_columnar(data, y, &splitter, sample_weight, group)?;
+            self.fit_trees_columnar_impl(data, y, &splitter, sample_weight, group, shared)?;
         };
 
         Ok(())
@@ -477,8 +563,20 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.fit_trees_impl(data, y, splitter, sample_weight, group, None)
+    }
+
+    fn fit_trees_impl<T: Splitter>(
+        &mut self,
+        data: &Matrix<f64>,
+        y: &[f64],
+        splitter: &T,
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+        shared: Option<&mut SharedFitContext<'_>>,
+    ) -> Result<(), PerpetualError> {
         self.validate_parameters()?;
-        Self::validate_inputs(data.rows, y, sample_weight)?;
+        self.validate_inputs(data.rows, y, sample_weight)?;
 
         // initialize trees
         let start = Instant::now();
@@ -486,7 +584,10 @@ impl PerpetualBooster {
         // initialize objective function
         let objective_fn = &self.cfg.objective;
 
-        let pool = build_thread_pool(self.cfg.num_threads)?;
+        let pool = match shared.as_ref() {
+            Some(ctx) => std::sync::Arc::clone(ctx.pool),
+            None => build_thread_pool(self.cfg.num_threads)?,
+        };
         let parallel = pool.current_num_threads() > 1;
 
         // If reset, reset the trees. Otherwise continue training.
@@ -531,13 +632,25 @@ impl PerpetualBooster {
         //
         // In scikit-learn, they sample 200_000 records for generating the bins.
         // we could consider that, especially if this proved to be a large bottleneck...
-        let binned_data = bin_matrix(
-            data,
-            sample_weight,
-            self.cfg.max_bin,
-            self.cfg.missing,
-            self.cfg.categorical_features.as_ref(),
-        )?;
+        let do_bin = || {
+            bin_matrix(
+                data,
+                sample_weight,
+                self.cfg.max_bin,
+                self.cfg.missing,
+                self.cfg.categorical_features.as_ref(),
+            )
+        };
+        // Binning parallelizes over columns only inside a multi-thread pool, so
+        // `num_threads = Some(1)` still spawns zero threads.
+        let owned_bins;
+        let binned_data: &BinnedData<f64> = match shared.as_ref() {
+            Some(ctx) => ctx.binned_data,
+            None => {
+                owned_bins = if parallel { pool.install(do_bin)? } else { do_bin()? };
+                &owned_bins
+            }
+        };
         let bdata = Matrix::new(&binned_data.binned_data, data.rows, data.cols);
 
         let col_index: Vec<usize> = (0..data.cols).collect();
@@ -625,20 +738,35 @@ impl PerpetualBooster {
                 n.max(min_nodes).min(data_rows_cap).min(N_NODES_ALLOC_MAX)
             }
         };
-        let mut hist_arena = pool.install(|| {
-            if col_amount == col_index.len() {
-                HistogramArena::from_cuts(&binned_data.cuts, &col_index, is_const_hess, n_nodes_alloc)
-            } else {
-                HistogramArena::from_fixed(effective_max_bin, col_amount, is_const_hess, n_nodes_alloc)
+        let mut owned_arena: Option<HistogramArena> = None;
+        let (n_nodes_alloc, mut hist_tree): (usize, Vec<NodeHistogram>) = match shared {
+            Some(ctx) => {
+                let arena = ctx.arena.get_or_insert_with(|| {
+                    if col_amount == col_index.len() {
+                        HistogramArena::from_cuts(&binned_data.cuts, &col_index, is_const_hess, n_nodes_alloc)
+                    } else {
+                        HistogramArena::from_fixed(effective_max_bin, col_amount, is_const_hess, n_nodes_alloc)
+                    }
+                });
+                (arena.n_nodes(), arena.as_node_histograms())
             }
-        });
-        let mut hist_tree: Vec<NodeHistogram> = hist_arena.as_node_histograms();
+            None => {
+                let arena = owned_arena.insert(if col_amount == col_index.len() {
+                    HistogramArena::from_cuts(&binned_data.cuts, &col_index, is_const_hess, n_nodes_alloc)
+                } else {
+                    HistogramArena::from_fixed(effective_max_bin, col_amount, is_const_hess, n_nodes_alloc)
+                });
+                (arena.n_nodes(), arena.as_node_histograms())
+            }
+        };
 
         let mut split_info_vec: Vec<SplitInfo> = (0..col_amount).map(|_| SplitInfo::default()).collect();
         let mut split_info_slice = SplitInfoSlice::new(&mut split_info_vec);
 
         // Pre-allocate index buffer, reused across iterations
         let mut index_buf = data.index.to_owned();
+        // Per-row loss decrement scratch buffer, reused across trees.
+        let mut loss_decr_buf = vec![0.0_f32; y.len()];
 
         let mut total_ensemble_bytes = 0_usize;
 
@@ -669,20 +797,6 @@ impl PerpetualBooster {
                 &col_index_sample
             };
 
-            if col_amount != col_index.len() {
-                if parallel {
-                    pool.install(|| {
-                        hist_tree.iter().for_each(|h| {
-                            update_cuts(h, col_index_fit, &binned_data.cuts, true);
-                        });
-                    });
-                } else {
-                    hist_tree.iter().for_each(|h| {
-                        update_cuts(h, col_index_fit, &binned_data.cuts, false);
-                    });
-                }
-            }
-
             let mut tree = Tree::new();
             // Reset index buffer to original ordering for this iteration
             index_buf.copy_from_slice(&data.index);
@@ -707,18 +821,18 @@ impl PerpetualBooster {
                 &mut split_info_slice,
                 n_nodes_alloc,
                 self.cfg.save_node_stats,
+                &binned_data.cuts,
+                self.cfg.seed,
+                &mut loss_decr_buf,
             );
             self.update_predictions_inplace(&mut yhat, &tree, data);
             // Reclaim index buffer from tree for reuse
             index_buf = std::mem::take(&mut tree.train_index);
 
             if tree.nodes.len() < 5 {
-                let generalization = tree
-                    .nodes
-                    .values()
-                    .map(|n| n.stats.as_ref().and_then(|s| s.generalization).unwrap_or(0.0))
-                    .max_by(|a, b| a.total_cmp(b))
-                    .unwrap_or(0.0);
+                // Tracked during fitting independent of `save_node_stats`, so the
+                // stopping decision does not depend on whether stats are persisted.
+                let generalization = tree.max_generalization;
                 if generalization < GENERALIZATION_THRESHOLD_RELAXED && tree.stopper != TreeStopper::StepSize {
                     stopping += 1;
                     // If root node cannot be split due to no positive split gain, stop boosting.
@@ -758,10 +872,11 @@ impl PerpetualBooster {
             // Free training-only data before storing the tree
             tree.leaf_bounds = Vec::new();
             tree.train_index = Vec::new();
+            tree.nodes.shrink_to_fit();
 
             let cat_bytes: usize = tree
                 .nodes
-                .values()
+                .iter()
                 .map(|n| n.left_cats.as_ref().map_or(0, |c| c.len()))
                 .sum();
             let tree_bytes = (tree.nodes.capacity() as f32 * ensemble_node_size) as usize
@@ -830,13 +945,28 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
+        self.fit_trees_columnar_impl(data, y, splitter, sample_weight, group, None)
+    }
+
+    fn fit_trees_columnar_impl<T: Splitter>(
+        &mut self,
+        data: &ColumnarMatrix<f64>,
+        y: &[f64],
+        splitter: &T,
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+        shared: Option<&mut SharedFitContext<'_>>,
+    ) -> Result<(), PerpetualError> {
         self.validate_parameters()?;
-        Self::validate_inputs(data.rows, y, sample_weight)?;
+        self.validate_inputs(data.rows, y, sample_weight)?;
 
         let start = Instant::now();
         let objective_fn = &self.cfg.objective;
 
-        let pool = build_thread_pool(self.cfg.num_threads)?;
+        let pool = match shared.as_ref() {
+            Some(ctx) => std::sync::Arc::clone(ctx.pool),
+            None => build_thread_pool(self.cfg.num_threads)?,
+        };
         let parallel = pool.current_num_threads() > 1;
 
         // If reset, reset the trees. Otherwise continue training.
@@ -874,13 +1004,23 @@ impl PerpetualBooster {
         let is_const_hess = hess.is_none();
 
         // Generate binned data using columnar binning
-        let binned_data = bin_columnar_matrix(
-            data,
-            sample_weight,
-            self.cfg.max_bin,
-            self.cfg.missing,
-            self.cfg.categorical_features.as_ref(),
-        )?;
+        let do_bin = || {
+            bin_columnar_matrix(
+                data,
+                sample_weight,
+                self.cfg.max_bin,
+                self.cfg.missing,
+                self.cfg.categorical_features.as_ref(),
+            )
+        };
+        let owned_bins;
+        let binned_data: &BinnedData<f64> = match shared.as_ref() {
+            Some(ctx) => ctx.binned_data,
+            None => {
+                owned_bins = if parallel { pool.install(do_bin)? } else { do_bin()? };
+                &owned_bins
+            }
+        };
         let bdata = Matrix::new(&binned_data.binned_data, data.rows, data.cols);
 
         let col_index: Vec<usize> = (0..data.cols).collect();
@@ -964,19 +1104,34 @@ impl PerpetualBooster {
             }
         };
 
-        let mut hist_arena = pool.install(|| {
-            if col_amount == col_index.len() {
-                HistogramArena::from_cuts(&binned_data.cuts, &col_index, is_const_hess, n_nodes_alloc)
-            } else {
-                HistogramArena::from_fixed(effective_max_bin, col_amount, is_const_hess, n_nodes_alloc)
+        let mut owned_arena: Option<HistogramArena> = None;
+        let (n_nodes_alloc, mut hist_tree): (usize, Vec<NodeHistogram>) = match shared {
+            Some(ctx) => {
+                let arena = ctx.arena.get_or_insert_with(|| {
+                    if col_amount == col_index.len() {
+                        HistogramArena::from_cuts(&binned_data.cuts, &col_index, is_const_hess, n_nodes_alloc)
+                    } else {
+                        HistogramArena::from_fixed(effective_max_bin, col_amount, is_const_hess, n_nodes_alloc)
+                    }
+                });
+                (arena.n_nodes(), arena.as_node_histograms())
             }
-        });
-        let mut hist_tree: Vec<NodeHistogram> = hist_arena.as_node_histograms();
+            None => {
+                let arena = owned_arena.insert(if col_amount == col_index.len() {
+                    HistogramArena::from_cuts(&binned_data.cuts, &col_index, is_const_hess, n_nodes_alloc)
+                } else {
+                    HistogramArena::from_fixed(effective_max_bin, col_amount, is_const_hess, n_nodes_alloc)
+                });
+                (arena.n_nodes(), arena.as_node_histograms())
+            }
+        };
         let mut split_info_vec: Vec<SplitInfo> = (0..col_amount).map(|_| SplitInfo::default()).collect();
         let mut split_info_slice = SplitInfoSlice::new(&mut split_info_vec);
 
         // Pre-allocate index buffer, reused across iterations
         let mut index_buf = data.index.to_owned();
+        // Per-row loss decrement scratch buffer, reused across trees.
+        let mut loss_decr_buf = vec![0.0_f32; y.len()];
 
         let mut total_ensemble_bytes = 0_usize;
 
@@ -1007,20 +1162,6 @@ impl PerpetualBooster {
                 &col_index_sample
             };
 
-            if col_amount != col_index.len() {
-                if parallel {
-                    pool.install(|| {
-                        hist_tree.iter().for_each(|h| {
-                            update_cuts(h, col_index_fit, &binned_data.cuts, true);
-                        });
-                    });
-                } else {
-                    hist_tree.iter().for_each(|h| {
-                        update_cuts(h, col_index_fit, &binned_data.cuts, false);
-                    });
-                }
-            }
-
             let mut tree = Tree::new();
             // Reset index buffer to original ordering for this iteration
             index_buf.copy_from_slice(&data.index);
@@ -1045,6 +1186,9 @@ impl PerpetualBooster {
                 &mut split_info_slice,
                 n_nodes_alloc,
                 self.cfg.save_node_stats,
+                &binned_data.cuts,
+                self.cfg.seed,
+                &mut loss_decr_buf,
             );
 
             self.update_predictions_inplace_columnar(&mut yhat, &tree, data);
@@ -1052,12 +1196,9 @@ impl PerpetualBooster {
             index_buf = std::mem::take(&mut tree.train_index);
 
             if tree.nodes.len() < 5 {
-                let generalization = tree
-                    .nodes
-                    .values()
-                    .map(|n| n.stats.as_ref().and_then(|s| s.generalization).unwrap_or(0.0))
-                    .max_by(|a, b| a.total_cmp(b))
-                    .unwrap_or(0.0);
+                // Tracked during fitting independent of `save_node_stats`, so the
+                // stopping decision does not depend on whether stats are persisted.
+                let generalization = tree.max_generalization;
                 if generalization < GENERALIZATION_THRESHOLD_RELAXED && tree.stopper != TreeStopper::StepSize {
                     stopping += 1;
                     if tree.nodes.len() == 1 {
@@ -1096,10 +1237,11 @@ impl PerpetualBooster {
             // Free training-only data before storing the tree
             tree.leaf_bounds = Vec::new();
             tree.train_index = Vec::new();
+            tree.nodes.shrink_to_fit();
 
             let cat_bytes: usize = tree
                 .nodes
-                .values()
+                .iter()
                 .map(|n| n.left_cats.as_ref().map_or(0, |c| c.len()))
                 .sum();
             let tree_bytes = (tree.nodes.capacity() as f32 * ensemble_node_size) as usize
@@ -1642,7 +1784,7 @@ mod perpetual_booster_test {
         ];
         for (i, tree) in booster.get_prediction_trees().iter().enumerate() {
             let nodes = &tree.nodes;
-            let root_node = nodes.get(&0).unwrap();
+            let root_node = nodes.first().unwrap();
             println!("Tree {}: nodes.len = {}", i, nodes.len());
             assert_eq!(3, nodes.len());
             assert_eq!(root_node.split_feature, split_features_test[i]);
@@ -1701,7 +1843,7 @@ mod perpetual_booster_test {
 
         let trees = model.get_prediction_trees();
         println!("trees = {}", trees.len());
-        assert_eq!(trees.len(), 41);
+        assert_eq!(trees.len(), 42);
 
         Ok(())
     }
@@ -1964,7 +2106,9 @@ mod perpetual_booster_test {
 
     /// Deterministic uniform [0, 1) generator, keeps the tests below independent of the `rand` API.
     fn lcg(state: &mut u64) -> f64 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*state >> 11) as f64 / (1u64 << 53) as f64
     }
 
@@ -1993,7 +2137,11 @@ mod perpetual_booster_test {
                     .set_monotone_constraints(Some(ConstraintMap::from([(0, constraint)])));
                 booster.fit(&data, y, None, None).unwrap();
 
-                let sign = if matches!(constraint, Constraint::Positive) { 1.0 } else { -1.0 };
+                let sign = if matches!(constraint, Constraint::Positive) {
+                    1.0
+                } else {
+                    -1.0
+                };
                 let grid: Vec<f64> = (0..41).map(|i| -3.0 + 0.15 * i as f64).collect();
                 for _ in 0..100 {
                     let mut probe = grid.clone();

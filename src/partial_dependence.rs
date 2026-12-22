@@ -1,10 +1,11 @@
 //! Partial Dependence
 //!
 //! Utilities for calculating partial dependence of features in a decision tree model.
-use crate::{tree::core::Tree, utils::is_missing};
+use crate::tree::core::Tree;
 
+#[inline]
 fn get_node_cover(tree: &Tree, node_idx: usize) -> f32 {
-    tree.nodes[&node_idx].hessian_sum
+    tree.nodes[node_idx].hessian_sum
 }
 
 pub fn tree_partial_dependence(
@@ -15,27 +16,29 @@ pub fn tree_partial_dependence(
     proportion: f32,
     missing: &f64,
 ) -> f64 {
-    let n = &tree.nodes[&node_idx];
+    if tree.nodes.is_empty() || proportion == 0.0 {
+        return 0.0;
+    }
+    let n = &tree.nodes[node_idx];
     if n.is_leaf {
         f64::from(proportion * n.weight_value)
     } else if n.split_feature == feature {
-        let child = if is_missing(&value, missing) {
-            n.missing_node
-        } else if value < n.split_value {
-            n.left_child
-        } else {
-            n.right_child
-        };
+        // Delegate routing to `Node::get_child_idx` so numerical, categorical
+        // (`left_cats` bitset), and missing values are all handled identically to inference.
+        let child = n.get_child_idx(&value, missing);
         tree_partial_dependence(tree, child, feature, value, proportion, missing)
     } else {
-        let left_cover = get_node_cover(tree, n.left_child);
-        let right_cover = get_node_cover(tree, n.right_child);
+        let left_cover = get_node_cover(tree, n.left_child).max(0.0);
+        let right_cover = get_node_cover(tree, n.right_child).max(0.0);
         let missing_cover = if n.has_missing_branch() {
-            get_node_cover(tree, n.missing_node)
+            get_node_cover(tree, n.missing_node).max(0.0)
         } else {
             0.0
         };
         let total_cover = left_cover + right_cover + missing_cover;
+        if total_cover <= 0.0 {
+            return f64::from(proportion * n.weight_value);
+        }
         let missing_pd = if n.has_missing_branch() {
             tree_partial_dependence(
                 tree,
@@ -137,6 +140,9 @@ mod tests {
             &mut split_info_slice,
             n_nodes_alloc,
             false,
+            &b.cuts,
+            0,
+            &mut vec![0.0; y.len()],
         );
 
         let pdp1 = tree_partial_dependence(&tree, 0, 0, 1.0, 1.0, &f64::NAN);

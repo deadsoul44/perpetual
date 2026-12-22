@@ -86,6 +86,35 @@ impl PartialEq for SplittableNode {
 impl Eq for SplittableNode {}
 
 impl Node {
+    /// Sentinel `num` value marking a pruned/removed slot prior to compaction.
+    pub const TOMBSTONE_NUM: usize = usize::MAX;
+
+    /// Construct a tombstoned placeholder node.
+    #[inline]
+    pub fn tombstone() -> Self {
+        Node {
+            num: Self::TOMBSTONE_NUM,
+            weight_value: 0.0,
+            hessian_sum: 0.0,
+            split_value: 0.0,
+            split_feature: 0,
+            split_gain: 0.0,
+            missing_node: 0,
+            left_child: 0,
+            right_child: 0,
+            is_leaf: true,
+            parent_node: 0,
+            left_cats: None,
+            stats: None,
+        }
+    }
+
+    /// Returns `true` if this slot has been removed by pruning and awaits compaction.
+    #[inline(always)]
+    pub fn is_tombstone(&self) -> bool {
+        self.num == Self::TOMBSTONE_NUM
+    }
+
     /// Update all the info that is needed if this node is a
     /// parent node, this consumes the SplitableNode.
     pub fn make_parent_node(&mut self, split_node: SplittableNode, eta: f32) {
@@ -105,6 +134,7 @@ impl Node {
         }
     }
     /// Get the path that should be traveled down, given a value.
+    #[inline(always)]
     pub fn get_child_idx(&self, v: &f64, missing: &f64) -> usize {
         // Check for missing values FIRST
         if is_missing(v, missing) {
@@ -113,7 +143,11 @@ impl Node {
 
         // Then check categorical splits
         if let Some(left_cats) = &self.left_cats {
-            let cat_idx = *v as usize;
+            let vf = *v;
+            if vf < 0.0 || !vf.is_finite() {
+                return self.right_child;
+            }
+            let cat_idx = vf as usize;
             let byte_idx = cat_idx >> 3;
             let bit_idx = cat_idx & 7;
             if let Some(&byte) = left_cats.get(byte_idx) {
@@ -135,6 +169,7 @@ impl Node {
         }
     }
 
+    #[inline(always)]
     pub fn has_missing_branch(&self) -> bool {
         (self.missing_node != self.right_child) && (self.missing_node != self.left_child)
     }

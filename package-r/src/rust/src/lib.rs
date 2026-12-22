@@ -1,10 +1,10 @@
-use perpetual_rs::Matrix;
-use perpetual_rs::MultiOutputBooster;
-use perpetual_rs::PerpetualBooster as CratePerpetualBooster;
 use perpetual_rs::booster::config::{
     BoosterConfig, BoosterIO, CalibrationMethod, ContributionsMethod, ImportanceMethod, MissingNodeTreatment,
 };
 use perpetual_rs::objective::Objective;
+use perpetual_rs::Matrix;
+use perpetual_rs::MultiOutputBooster;
+use perpetual_rs::PerpetualBooster as CratePerpetualBooster;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_void};
 use std::slice;
@@ -61,26 +61,64 @@ extern "C" {
     fn Rf_error(msg: *const c_char, ...) -> !;
 }
 
-// Helpers
+// R's NA sentinel for INTSXP and LGLSXP (`INT_MIN`).
+const R_NA_INT: i32 = i32::MIN;
+
+/// Format a message into a stack-allocated NUL-terminated `[u8; 512]` buffer so all Rust heap
+/// values (`String`, `CString`, `Box<dyn Any>`, `PerpetualError`) can be dropped *before*
+/// `Rf_error` performs a C `longjmp` out of the frame.
+fn write_stack_err_buf(prefix: Option<&str>, msg: &str) -> [u8; 512] {
+    let mut buf = [0u8; 512];
+    let cap = buf.len() - 1; // Reserve final byte for '\0'
+    let mut pos = 0usize;
+
+    let mut push_sanitized = |s: &str| {
+        for &b in s.as_bytes() {
+            if pos >= cap {
+                break;
+            }
+            buf[pos] = if b == 0 { b' ' } else { b };
+            pos += 1;
+        }
+    };
+
+    if let Some(p) = prefix {
+        push_sanitized(p);
+    }
+    push_sanitized(msg);
+    buf[pos] = 0;
+    buf
+}
+
+#[inline(never)]
+unsafe fn r_error_from_buf(buf: &[u8; 512]) -> ! {
+    // Always pass "%s" as the format string so `%` characters in error messages never trigger format-string UB.
+    Rf_error(b"%s\0".as_ptr() as *const c_char, buf.as_ptr() as *const c_char);
+}
+
 unsafe fn r_error(msg: &str) -> ! {
-    let s = CString::new(msg).unwrap_or(CString::new("Unknown error").unwrap());
-    // The message is an argument, it must never be used as the printf-style format string.
-    Rf_error(b"%s\0".as_ptr() as *const c_char, s.as_ptr());
+    let buf = write_stack_err_buf(None, msg);
+    r_error_from_buf(&buf)
 }
 
 macro_rules! r_safe {
     ($body:expr) => {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body)) {
             Ok(result) => result,
-            Err(e) => {
-                let msg = if let Some(s) = e.downcast_ref::<&str>() {
-                    *s
-                } else if let Some(s) = e.downcast_ref::<String>() {
-                    s.as_str()
-                } else {
-                    "Unknown panic in Rust code"
+            Err(payload) => {
+                let buf = {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        *s
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.as_str()
+                    } else {
+                        "Unknown panic in Rust code"
+                    };
+                    write_stack_err_buf(Some("Rust panic: "), msg)
                 };
-                unsafe { r_error(&format!("Rust panic: {}", msg)) }
+                // Explicitly drop the panic payload on the Rust heap BEFORE `Rf_error` longjmps.
+                drop(payload);
+                unsafe { r_error_from_buf(&buf) }
             }
         }
     };
@@ -94,7 +132,15 @@ impl<T, E: std::fmt::Display> OrRError<T> for Result<T, E> {
     fn or_r_error(self, msg: &str) -> T {
         match self {
             Ok(v) => v,
-            Err(e) => unsafe { r_error(&format!("{}: {}", msg, e)) },
+            Err(e) => {
+                let buf = {
+                    let formatted = format!("{msg}: {e}");
+                    write_stack_err_buf(None, &formatted)
+                };
+                // Drop `e` before `Rf_error` longjmps.
+                drop(e);
+                unsafe { r_error_from_buf(&buf) }
+            }
         }
     }
 }
@@ -109,7 +155,7 @@ impl<T> OrRError<T> for Option<T> {
 }
 
 unsafe fn is_nil(sexp: SEXP) -> bool {
-    sexp == R_NilValue
+    sexp.is_null() || sexp == R_NilValue
 }
 
 unsafe fn get_f64(sexp: SEXP) -> f64 {
@@ -122,7 +168,7 @@ unsafe fn get_int(sexp: SEXP) -> i32 {
 
 unsafe fn get_bool(sexp: SEXP) -> bool {
     let val = *LOGICAL(sexp);
-    val != 0
+    val != 0 && val != R_NA_INT
 }
 
 unsafe fn get_str(sexp: SEXP) -> String {
@@ -130,21 +176,91 @@ unsafe fn get_str(sexp: SEXP) -> String {
     CStr::from_ptr(char_ptr).to_string_lossy().into_owned()
 }
 
-// Helpers for Options
+/// Validate `(rows, cols)` from R `INTSXP` scalars and construct a zero-copy `Matrix<'a, f64>`.
+unsafe fn matrix_from_sexp<'a>(flat_data: SEXP, rows: SEXP, cols: SEXP) -> Matrix<'a, f64> {
+    let r = get_int(rows);
+    let c = get_int(cols);
+    if r == R_NA_INT || c == R_NA_INT || r < 0 || c < 0 {
+        r_error("Matrix dimensions (rows, cols) must be non-negative non-NA integers");
+    }
+    let rows_val = r as usize;
+    let cols_val = c as usize;
+    let expected = match rows_val.checked_mul(cols_val) {
+        Some(v) => v,
+        None => r_error("Matrix dimension overflow in rows * cols"),
+    };
+    let actual = Rf_xlength(flat_data);
+    if actual < 0 || (actual as usize) != expected {
+        let buf = {
+            let s = format!(
+                "Feature buffer length ({actual}) does not match rows ({rows_val}) * cols ({cols_val}) = {expected}"
+            );
+            write_stack_err_buf(None, &s)
+        };
+        r_error_from_buf(&buf);
+    }
+    let data_slice = if expected == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(REAL(flat_data), expected)
+    };
+    Matrix::new(data_slice, rows_val, cols_val)
+}
+
+// Helpers for Options (treating R NA sentinels as None unless `missing` parameter)
 unsafe fn opt_f64(sexp: SEXP) -> Option<f64> {
-    if is_nil(sexp) { None } else { Some(get_f64(sexp)) }
+    if is_nil(sexp) || Rf_xlength(sexp) == 0 {
+        None
+    } else {
+        let v = get_f64(sexp);
+        if v.is_nan() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+}
+
+unsafe fn opt_f64_allow_nan(sexp: SEXP) -> Option<f64> {
+    if is_nil(sexp) || Rf_xlength(sexp) == 0 {
+        None
+    } else {
+        Some(get_f64(sexp))
+    }
 }
 
 unsafe fn opt_i32(sexp: SEXP) -> Option<i32> {
-    if is_nil(sexp) { None } else { Some(get_int(sexp)) }
+    if is_nil(sexp) || Rf_xlength(sexp) == 0 {
+        None
+    } else {
+        let v = get_int(sexp);
+        if v == R_NA_INT {
+            None
+        } else {
+            Some(v)
+        }
+    }
 }
 
 unsafe fn opt_bool(sexp: SEXP) -> Option<bool> {
-    if is_nil(sexp) { None } else { Some(get_bool(sexp)) }
+    if is_nil(sexp) || Rf_xlength(sexp) == 0 {
+        None
+    } else {
+        let v = *LOGICAL(sexp);
+        if v == R_NA_INT {
+            None
+        } else {
+            Some(v != 0)
+        }
+    }
 }
 
 unsafe fn opt_str(sexp: SEXP) -> Option<String> {
-    if is_nil(sexp) { None } else { Some(get_str(sexp)) }
+    if is_nil(sexp) || Rf_xlength(sexp) == 0 {
+        None
+    } else {
+        Some(get_str(sexp))
+    }
 }
 
 // --- Logic ---
@@ -202,6 +318,7 @@ pub unsafe extern "C" fn PerpetualBooster_new(
     seed: SEXP,
     calibration_method: SEXP,
     save_node_stats: SEXP,
+    categorical_features: SEXP,
 ) -> SEXP {
     r_safe!(unsafe {
         let mut config = BoosterConfig::default();
@@ -223,14 +340,16 @@ pub unsafe extern "C" fn PerpetualBooster_new(
             config.budget = b as f32;
         }
         if let Some(mb) = opt_i32(max_bin) {
-            config.max_bin = mb as u16;
+            if mb > 0 {
+                config.max_bin = mb.min(u16::MAX as i32) as u16;
+            }
         }
         if let Some(nt) = opt_i32(num_threads) {
             if nt > 0 {
                 config.num_threads = Some(nt as usize);
             }
         }
-        if let Some(val) = opt_f64(missing) {
+        if let Some(val) = opt_f64_allow_nan(missing) {
             config.missing = val;
         }
         if let Some(val) = opt_bool(allow_missing_splits) {
@@ -253,7 +372,9 @@ pub unsafe extern "C" fn PerpetualBooster_new(
         }
 
         if let Some(val) = opt_i32(log_iterations) {
-            config.log_iterations = val as usize;
+            if val >= 0 {
+                config.log_iterations = val as usize;
+            }
         }
         if let Some(val) = opt_f64(quantile) {
             match &mut config.objective {
@@ -269,20 +390,40 @@ pub unsafe extern "C" fn PerpetualBooster_new(
             config.timeout = Some(val as f32);
         }
         if let Some(val) = opt_i32(iteration_limit) {
-            config.iteration_limit = Some(val as usize);
+            if val > 0 {
+                config.iteration_limit = Some(val as usize);
+            }
         }
         if let Some(val) = opt_f64(memory_limit) {
             config.memory_limit = Some(val as f32);
         }
         if let Some(val) = opt_i32(stopping_rounds) {
-            config.stopping_rounds = Some(val as usize);
+            if val > 0 {
+                config.stopping_rounds = Some(val as usize);
+            }
         }
         if let Some(val) = opt_i32(seed) {
-            config.seed = val as u64;
+            config.seed = val.max(0) as u64;
         }
 
         if let Some(val) = opt_bool(save_node_stats) {
             config.save_node_stats = val;
+        }
+
+        if !is_nil(categorical_features) {
+            let n_cats = Rf_xlength(categorical_features);
+            if n_cats > 0 {
+                let slice_cats = slice::from_raw_parts(INTEGER(categorical_features), n_cats as usize);
+                let mut set = std::collections::HashSet::with_capacity(slice_cats.len());
+                for &c in slice_cats {
+                    if c != R_NA_INT && c >= 0 {
+                        set.insert(c as usize);
+                    }
+                }
+                if !set.is_empty() {
+                    config.categorical_features = Some(set);
+                }
+            }
         }
 
         let booster = PerpetualBoosterWrapper {
@@ -298,26 +439,49 @@ pub unsafe extern "C" fn PerpetualBooster_new(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn PerpetualBooster_fit(ptr: SEXP, flat_data: SEXP, rows: SEXP, cols: SEXP, y: SEXP) -> SEXP {
+pub unsafe extern "C" fn PerpetualBooster_fit(
+    ptr: SEXP,
+    flat_data: SEXP,
+    rows: SEXP,
+    cols: SEXP,
+    y: SEXP,
+    classes_sexp: SEXP,
+) -> SEXP {
     r_safe!(unsafe {
         let booster = &mut *booster_ptr(ptr);
+        let matrix = matrix_from_sexp(flat_data, rows, cols);
+        let rows_val = matrix.rows;
 
-        let rows_val = get_int(rows) as usize;
-        let cols_val = get_int(cols) as usize;
+        let y_len = Rf_xlength(y);
+        if y_len < 0 || (y_len as usize) != rows_val {
+            r_error("Target vector length must match nrow(x)");
+        }
+        let y_slice = if rows_val == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(REAL(y), rows_val)
+        };
 
-        let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
-        let y_slice = slice::from_raw_parts(REAL(y), Rf_xlength(y) as usize);
+        let is_classification = matches!(
+            booster.config.objective,
+            Objective::LogLoss | Objective::BrierLoss | Objective::HingeLoss
+        );
 
-        let _data_vec = data_slice.to_vec();
-        let matrix = Matrix::new(&_data_vec, rows_val, cols_val);
+        if is_classification {
+            if !is_nil(classes_sexp) && Rf_xlength(classes_sexp) > 0 {
+                let c_slice = slice::from_raw_parts(REAL(classes_sexp), Rf_xlength(classes_sexp) as usize);
+                booster.classes = c_slice.iter().copied().filter(|v| !v.is_nan()).collect();
+            } else {
+                let mut unique_classes: Vec<f64> = y_slice.iter().copied().filter(|v| !v.is_nan()).collect();
+                unique_classes.sort_by(|a, b| a.total_cmp(b));
+                unique_classes.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
+                booster.classes = unique_classes;
+            }
+        } else {
+            booster.classes.clear();
+        }
 
-        // Detect unique classes
-        let mut unique_classes: Vec<f64> = y_slice.iter().filter(|v| !v.is_nan()).cloned().collect();
-        unique_classes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        unique_classes.dedup_by(|a, b| (*a - *b).abs() < f64::EPSILON);
-        booster.classes = unique_classes;
-
-        if booster.classes.len() > 2 && matches!(booster.config.objective, Objective::LogLoss) {
+        if booster.classes.len() > 2 && matches!(booster.config.objective, Objective::LogLoss | Objective::BrierLoss) {
             // Multiclass logic
             let n_classes = booster.classes.len();
             let mut y_matrix_data = vec![0.0; rows_val * n_classes];
@@ -354,7 +518,7 @@ pub unsafe extern "C" fn PerpetualBooster_fit(ptr: SEXP, flat_data: SEXP, rows: 
             )
             .or_r_error("Failed to create MultiOutputBooster");
 
-            multi_booster = multi_booster.set_calibration_method(booster.config.calibration_method.clone());
+            multi_booster = multi_booster.set_calibration_method(booster.config.calibration_method);
 
             multi_booster
                 .fit(&matrix, &y_matrix, None, None)
@@ -398,10 +562,36 @@ pub unsafe extern "C" fn PerpetualBooster_fit(ptr: SEXP, flat_data: SEXP, rows: 
             )
             .or_r_error("Failed to create PerpetualBooster");
 
-            single_booster.cfg.calibration_method = booster.config.calibration_method.clone();
+            single_booster.cfg.calibration_method = booster.config.calibration_method;
+
+            // Ensure binary classification receives {0.0, 1.0} even if C entrypoint was called directly
+            let y_owned_bin: Option<Vec<f64>> = if is_classification && booster.classes.len() == 2 {
+                let c1 = booster.classes[1];
+                if (booster.classes[0] - 0.0).abs() > f64::EPSILON || (c1 - 1.0).abs() > f64::EPSILON {
+                    Some(
+                        y_slice
+                            .iter()
+                            .map(|&v| {
+                                if v.is_nan() {
+                                    f64::NAN
+                                } else if (v - c1).abs() < f64::EPSILON {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let y_fit_slice: &[f64] = y_owned_bin.as_deref().unwrap_or(y_slice);
 
             single_booster
-                .fit(&matrix, &y_slice.to_vec(), None, None::<&[u64]>)
+                .fit(&matrix, y_fit_slice, None, None::<&[u64]>)
                 .or_r_error("Failed to fit PerpetualBooster");
 
             if !booster.classes.is_empty() {
@@ -424,11 +614,7 @@ pub unsafe extern "C" fn PerpetualBooster_fit(ptr: SEXP, flat_data: SEXP, rows: 
 pub unsafe extern "C" fn PerpetualBooster_predict(ptr: SEXP, flat_data: SEXP, rows: SEXP, cols: SEXP) -> SEXP {
     r_safe!(unsafe {
         let booster = &*booster_ptr(ptr);
-        let rows_val = get_int(rows) as usize;
-        let cols_val = get_int(cols) as usize;
-        let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
-        let _data_vec = data_slice.to_vec();
-        let matrix = Matrix::new(&_data_vec, rows_val, cols_val);
+        let matrix = matrix_from_sexp(flat_data, rows, cols);
 
         let preds = match &booster.internal {
             Some(InternalBooster::Single(b)) => b.predict(&matrix, true),
@@ -437,9 +623,8 @@ pub unsafe extern "C" fn PerpetualBooster_predict(ptr: SEXP, flat_data: SEXP, ro
         };
 
         let result = Rf_protect(Rf_allocVector(REALSXP, preds.len() as R_xlen_t));
-        let r_data = REAL(result);
-        for (i, val) in preds.iter().enumerate() {
-            *r_data.add(i) = *val;
+        if !preds.is_empty() {
+            slice::from_raw_parts_mut(REAL(result), preds.len()).copy_from_slice(&preds);
         }
         Rf_unprotect(1);
         result
@@ -450,22 +635,20 @@ pub unsafe extern "C" fn PerpetualBooster_predict(ptr: SEXP, flat_data: SEXP, ro
 pub unsafe extern "C" fn PerpetualBooster_predict_proba(ptr: SEXP, flat_data: SEXP, rows: SEXP, cols: SEXP) -> SEXP {
     r_safe!(unsafe {
         let booster = &*booster_ptr(ptr);
-        let rows_val = get_int(rows) as usize;
-        let cols_val = get_int(cols) as usize;
-        let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
-        let _data_vec = data_slice.to_vec();
-        let matrix = Matrix::new(&_data_vec, rows_val, cols_val);
+        let matrix = matrix_from_sexp(flat_data, rows, cols);
 
         let preds = match &booster.internal {
-            Some(InternalBooster::Single(b)) => b.predict_proba(&matrix, true, false),
+            Some(InternalBooster::Single(b)) => {
+                let calibrated = b.isotonic_calibrator.is_some();
+                b.predict_proba(&matrix, true, calibrated)
+            }
             Some(InternalBooster::Multi(b)) => b.predict_proba(&matrix, true),
             None => r_error("Booster not fitted"),
         };
 
         let result = Rf_protect(Rf_allocVector(REALSXP, preds.len() as R_xlen_t));
-        let r_data = REAL(result);
-        for (i, val) in preds.iter().enumerate() {
-            *r_data.add(i) = *val;
+        if !preds.is_empty() {
+            slice::from_raw_parts_mut(REAL(result), preds.len()).copy_from_slice(&preds);
         }
         Rf_unprotect(1);
         result
@@ -592,11 +775,7 @@ pub unsafe extern "C" fn PerpetualBooster_predict_contributions(
 ) -> SEXP {
     r_safe!(unsafe {
         let booster = &*booster_ptr(ptr);
-        let rows_val = get_int(rows) as usize;
-        let cols_val = get_int(cols) as usize;
-        let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
-        let _data_vec = data_slice.to_vec();
-        let matrix = Matrix::new(&_data_vec, rows_val, cols_val);
+        let matrix = matrix_from_sexp(flat_data, rows, cols);
         let method_str = get_str(method);
 
         let method_enum = match method_str.to_lowercase().as_str() {
@@ -617,9 +796,8 @@ pub unsafe extern "C" fn PerpetualBooster_predict_contributions(
         };
 
         let result = Rf_protect(Rf_allocVector(REALSXP, contribs.len() as R_xlen_t));
-        let r_data = REAL(result);
-        for (i, val) in contribs.iter().enumerate() {
-            *r_data.add(i) = *val;
+        if !contribs.is_empty() {
+            slice::from_raw_parts_mut(REAL(result), contribs.len()).copy_from_slice(&contribs);
         }
         Rf_unprotect(1);
         result
@@ -649,16 +827,21 @@ pub unsafe extern "C" fn PerpetualBooster_calibrate(
             }
         }
 
-        let rows_cal_val = get_int(rows_cal) as usize;
-        let cols_cal_val = get_int(cols_cal) as usize;
-        let data_cal_slice = slice::from_raw_parts(REAL(flat_data_cal), rows_cal_val * cols_cal_val);
-        let y_cal_slice = slice::from_raw_parts(REAL(y_cal), Rf_xlength(y_cal) as usize);
-        let alpha_slice = slice::from_raw_parts(REAL(alpha), Rf_xlength(alpha) as usize);
-
-        let _data_cal_vec = data_cal_slice.to_vec();
-        let matrix_cal = Matrix::new(&_data_cal_vec, rows_cal_val, cols_cal_val);
-        let _y_cal_vec = y_cal_slice.to_vec();
-        let _alpha_vec = alpha_slice.to_vec();
+        let matrix_cal = matrix_from_sexp(flat_data_cal, rows_cal, cols_cal);
+        let y_cal_len = Rf_xlength(y_cal);
+        if y_cal_len < 0 || (y_cal_len as usize) != matrix_cal.rows {
+            r_error("Calibration target vector length must match nrow(x_cal)");
+        }
+        let y_cal_slice = if matrix_cal.rows == 0 {
+            &[]
+        } else {
+            slice::from_raw_parts(REAL(y_cal), matrix_cal.rows)
+        };
+        let alpha_len = Rf_xlength(alpha);
+        if alpha_len <= 0 {
+            r_error("alpha must contain at least one significance level");
+        }
+        let alpha_slice = slice::from_raw_parts(REAL(alpha), alpha_len as usize);
 
         match &mut booster.internal {
             Some(InternalBooster::Single(b)) => {
@@ -666,19 +849,21 @@ pub unsafe extern "C" fn PerpetualBooster_calibrate(
                 let is_classification = matches!(booster.config.objective, Objective::LogLoss);
 
                 if !is_classification && matches!(curr_method, CalibrationMethod::Conformal) {
-                    let rows_val = get_int(rows) as usize;
-                    let cols_val = get_int(cols) as usize;
-                    let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
-                    let y_slice = slice::from_raw_parts(REAL(y), Rf_xlength(y) as usize);
+                    let matrix = matrix_from_sexp(flat_data, rows, cols);
+                    let y_len = Rf_xlength(y);
+                    if y_len < 0 || (y_len as usize) != matrix.rows {
+                        r_error("Training target vector length must match nrow(x)");
+                    }
+                    let y_slice = if matrix.rows == 0 {
+                        &[]
+                    } else {
+                        slice::from_raw_parts(REAL(y), matrix.rows)
+                    };
 
-                    let _data_vec = data_slice.to_vec();
-                    let matrix = Matrix::new(&_data_vec, rows_val, cols_val);
-                    let _y_vec = y_slice.to_vec();
-
-                    b.calibrate_conformal(&matrix, &_y_vec, None, None, (&matrix_cal, &_y_cal_vec, &_alpha_vec))
+                    b.calibrate_conformal(&matrix, y_slice, None, None, (&matrix_cal, y_cal_slice, alpha_slice))
                         .or_r_error("Failed to calibrate (conformal)");
                 } else {
-                    b.calibrate(curr_method, (&matrix_cal, &_y_cal_vec, &_alpha_vec))
+                    b.calibrate(curr_method, (&matrix_cal, y_cal_slice, alpha_slice))
                         .or_r_error("Failed to calibrate");
                 }
             }
@@ -697,11 +882,7 @@ pub unsafe extern "C" fn PerpetualBooster_predict_intervals(
 ) -> SEXP {
     r_safe!(unsafe {
         let booster = &*booster_ptr(ptr);
-        let rows_val = get_int(rows) as usize;
-        let cols_val = get_int(cols) as usize;
-        let data_slice = slice::from_raw_parts(REAL(flat_data), rows_val * cols_val);
-        let _data_vec = data_slice.to_vec();
-        let matrix = Matrix::new(&_data_vec, rows_val, cols_val);
+        let matrix = matrix_from_sexp(flat_data, rows, cols);
 
         let result = match &booster.internal {
             Some(InternalBooster::Single(b)) => {
@@ -729,17 +910,17 @@ pub unsafe extern "C" fn PerpetualBooster_predict_intervals(
 
                 Rf_setAttrib(r_list, R_NamesSymbol, names_vec);
                 Rf_unprotect(2); // names_vec and r_list (wait, r_list must be protected until return if referenced, but here we return it)
-                // Actually Rf_unprotect pops items from stack.
-                // Stack: [r_list, names_vec] (top)
-                // Rf_unprotect(2) pops both.
-                // But we need to return r_list.
-                // If we unprotect, is it safe? Yes if we don't allocate more.
-                // BUT usually we return a protected value or it's implicitly part of result logic?
-                // In R extensions: "If you want to return a protected object, you should unprotect it first but better make sure it's safe."
-                // Typically: protect result -> do work -> unprotect(n) -> return result.
-                // If result is on stack, unprotecting it makes it vulnerable to GC if we allocate?
-                // No, we are returning immediately. And R function result is protected by caller.
-                // Rf_unprotect will happen at end
+                                 // Actually Rf_unprotect pops items from stack.
+                                 // Stack: [r_list, names_vec] (top)
+                                 // Rf_unprotect(2) pops both.
+                                 // But we need to return r_list.
+                                 // If we unprotect, is it safe? Yes if we don't allocate more.
+                                 // BUT usually we return a protected value or it's implicitly part of result logic?
+                                 // In R extensions: "If you want to return a protected object, you should unprotect it first but better make sure it's safe."
+                                 // Typically: protect result -> do work -> unprotect(n) -> return result.
+                                 // If result is on stack, unprotecting it makes it vulnerable to GC if we allocate?
+                                 // No, we are returning immediately. And R function result is protected by caller.
+                                 // Rf_unprotect will happen at end
                 r_list
             }
             _ => r_error("Prediction intervals not supported"),

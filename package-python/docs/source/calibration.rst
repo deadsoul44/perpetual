@@ -114,7 +114,7 @@ On the California Housing dataset at a target coverage rate of ``0.90``, both MA
      - **0.907**
      - **1.450**
 
-See :doc:`blog/confidence`, :doc:`blog/decisioning`, :doc:`blog/scoring`, and :doc:`case_studies` for full articles on Conformalized Quantile Regression, calibrated lending decisions, and profit-driven lead scoring.
+See :doc:`blog/confidence`, :doc:`blog/decisioning`, and :doc:`blog/scoring` for full articles on Conformalized Quantile Regression, calibrated lending decisions, and profit-driven lead scoring.
 
 Tutorials
 ---------

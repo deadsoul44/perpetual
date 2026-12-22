@@ -27,6 +27,20 @@ pub fn int_map_to_constraint_map(int_map: HashMap<usize, i8>) -> PyResult<Constr
     Ok(constraints)
 }
 
+/// Construct a [`Matrix`] after validating `rows * cols == slice.len()`, returning `PyValueError` on mismatch.
+pub fn checked_matrix<'a, T>(slice: &'a [T], rows: usize, cols: usize) -> PyResult<Matrix<'a, T>> {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| PyValueError::new_err(format!("Matrix dimension overflow: rows={rows}, cols={cols}")))?;
+    if slice.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "Matrix buffer length {} does not match rows ({rows}) * cols ({cols}) = {expected}",
+            slice.len()
+        )));
+    }
+    Ok(Matrix::new(slice, rows, cols))
+}
+
 /// Convert a `Result<T, E>` into a `PyResult<T>` using `PyValueError`.
 pub fn to_value_error<T, E: std::fmt::Display>(value: Result<T, E>) -> Result<T, PyErr> {
     match value {

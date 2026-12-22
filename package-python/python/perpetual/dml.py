@@ -26,12 +26,17 @@ and the effect model minimizes the R-Learner / DML objective:
     L = \bigl(\tilde{Y} - \theta(X) \cdot \tilde{W}\bigr)^2
 """
 
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 from typing_extensions import Self
 
-from perpetual.meta_learners import _prepare_params
+from perpetual.meta_learners import (
+    _convert_fit_covariates,
+    _convert_predict_covariates,
+    _prepare_params,
+    _rust_init_params,
+)
 from perpetual.perpetual import DMLEstimator as RustDMLEstimator
 
 
@@ -94,14 +99,18 @@ class DMLEstimator:
     ):
         if n_folds < 2:
             raise ValueError("n_folds must be >= 2.")
+        if not np.isfinite(clip) or clip <= 0.0:
+            raise ValueError("clip must be > 0.")
         self.budget = budget
         self.n_folds = n_folds
         self.clip = clip
         self._params = _prepare_params(budget, kwargs)
         self._params["n_folds"] = n_folds
         self._params["clip"] = clip
-        self.learner = RustDMLEstimator(**self._params)
+        self.learner = RustDMLEstimator(**_rust_init_params(self._params))
         self._n_features: Optional[int] = None
+        self.feature_names_in_: Optional[List[str]] = None
+        self.cat_mapping: Dict[str, Any] = {}
 
     def fit(self, X, w, y) -> Self:
         """Fit the DML estimator natively with cross-fitting.
@@ -109,7 +118,7 @@ class DMLEstimator:
         Parameters
         ----------
         X : array-like of shape (n_samples, n_features)
-            Covariate matrix.
+            Covariate matrix (NumPy array, Pandas DataFrame, or Polars DataFrame).
         w : array-like of shape (n_samples,)
             Treatment variable (continuous or binary).
         y : array-like of shape (n_samples,)
@@ -120,14 +129,21 @@ class DMLEstimator:
         self
             Fitted estimator.
         """
-        x_arr = np.asarray(X, dtype=float, order="F")
-        self._n_features = x_arr.shape[1]
+        features, flat_x, rows, cols, cat_idx, cat_map = _convert_fit_covariates(
+            X, self._params["categorical_features"], self._params["max_cat"]
+        )
+        self.feature_names_in_ = features
+        self.cat_mapping = cat_map or {}
+        self._n_features = cols
+        self.learner = RustDMLEstimator(
+            **_rust_init_params(self._params, features, cat_idx)
+        )
         self.learner.fit(
-            x_arr.ravel(order="F"),
-            x_arr.shape[0],
-            x_arr.shape[1],
-            np.asarray(w, dtype=float),
-            np.asarray(y, dtype=float),
+            flat_x,
+            rows,
+            cols,
+            np.ascontiguousarray(w, dtype=np.float64),
+            np.ascontiguousarray(y, dtype=np.float64),
         )
         return self
 
@@ -140,22 +156,9 @@ class DMLEstimator:
         return np.array([importances_map.get(i, 0.0) for i in range(self._n_features)])
 
     def predict(self, X) -> np.ndarray:
-        """Predict CATE (heterogeneous treatment effect).
-
-        Parameters
-        ----------
-        X : array-like of shape (n_samples, n_features)
-            Covariate matrix.
-
-        Returns
-        -------
-        ndarray of shape (n_samples,)
-            Estimated :math:`\theta(X)` for each sample.
-        """
-        x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(
-            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
-        )
+        """Predict CATE (heterogeneous treatment effect)."""
+        flat_x, rows, cols = _convert_predict_covariates(X, self.cat_mapping)
+        return self.learner.predict(flat_x, rows, cols)
 
     def ate_inference(self) -> Dict[str, float]:
         """Compute the Average Treatment Effect (ATE) and statistical inference.

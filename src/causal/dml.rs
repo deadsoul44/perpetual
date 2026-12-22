@@ -31,7 +31,9 @@
 //! should provide cross-fitted residuals or use the Python-side `DRLearner`
 //! which handles it automatically.
 
+use crate::causal::{kfold_indices, subset_matrix_data};
 use crate::data::Matrix;
+use crate::errors::PerpetualError;
 use crate::metrics::evaluation::Metric;
 use crate::objective::ObjectiveFunction;
 use serde::{Deserialize, Serialize};
@@ -43,7 +45,7 @@ const HESSIAN_FLOOR: f64 = 1e-6;
 /// Double Machine Learning (DML) objective for heterogeneous treatment effects.
 ///
 /// Fits $\theta(X)$ by minimizing the orthogonalized squared loss:
-/// $$L = \bigl(\tilde{Y}_i - \theta(X_i) \cdot \tilde{W}_i\bigr)^2$$
+/// $$L = \frac{1}{2}\bigl(\tilde{Y}_i - \theta(X_i) \cdot \tilde{W}_i\bigr)^2$$
 ///
 /// where:
 /// * $\tilde{Y}_i = Y_i - \hat{g}(X_i)$ — outcome residual,
@@ -82,30 +84,24 @@ impl DMLObjective {
 }
 
 impl ObjectiveFunction for DMLObjective {
-    fn loss(&self, _y: &[f64], yhat: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
-        // L_i = (y_res_i - theta_i * w_res_i)^2
-        // Here `yhat` is theta(X) from the booster.
-        yhat.iter()
-            .zip(self.y_residual.iter())
-            .zip(self.w_residual.iter())
-            .map(|((theta, yr), wr)| {
-                let diff = yr - theta * wr;
-                (diff * diff) as f32
-            })
-            .collect()
+    fn loss(&self, _y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
+        let n = yhat.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let diff = self.y_residual[i] - yhat[i] * self.w_residual[i];
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+            out.push((0.5 * diff * diff * sw) as f32);
+        }
+        out
     }
 
     fn gradient(
         &self,
         _y: &[f64],
         yhat: &[f64],
-        _sample_weight: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
         _group: Option<&[u64]>,
     ) -> (Vec<f32>, Option<Vec<f32>>) {
-        // d/dtheta of 0.5 * (y_res - theta * w_res)^2
-        // g = -w_res * (y_res - theta * w_res) = -w_res * y_res + theta * w_res^2
-        // h = w_res^2
-
         let n = yhat.len();
         let mut grad = Vec::with_capacity(n);
         let mut hess = Vec::with_capacity(n);
@@ -113,9 +109,10 @@ impl ObjectiveFunction for DMLObjective {
         for (i, &theta) in yhat.iter().enumerate().take(n) {
             let yr = self.y_residual[i];
             let wr = self.w_residual[i];
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
 
-            let g = -wr * yr + theta * wr * wr;
-            let h = (wr * wr).max(HESSIAN_FLOOR);
+            let g = (-wr * yr + theta * wr * wr) * sw;
+            let h = ((wr * wr) * sw).max(HESSIAN_FLOOR);
 
             grad.push(g as f32);
             hess.push(h as f32);
@@ -124,20 +121,52 @@ impl ObjectiveFunction for DMLObjective {
         (grad, Some(hess))
     }
 
-    fn initial_value(&self, _y: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
-        // OLS-style initial estimate: sum(y_res * w_res) / sum(w_res^2)
-        let num: f64 = self
-            .y_residual
-            .iter()
-            .zip(self.w_residual.iter())
-            .map(|(yr, wr)| yr * wr)
-            .sum();
-        let den: f64 = self.w_residual.iter().map(|wr| wr * wr).sum();
+    fn gradient_and_loss_into(
+        &self,
+        _y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let n = yhat.len();
+        let h_buf = hess.get_or_insert_with(|| vec![0.0; n]);
+        if h_buf.len() != n {
+            h_buf.resize(n, 0.0);
+        }
+        for i in 0..n {
+            let yr = self.y_residual[i];
+            let wr = self.w_residual[i];
+            let diff = yr - yhat[i] * wr;
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+
+            grad[i] = (-wr * diff * sw) as f32;
+            h_buf[i] = ((wr * wr) * sw).max(HESSIAN_FLOOR) as f32;
+            loss[i] = (0.5 * diff * diff * sw) as f32;
+        }
+    }
+
+    fn initial_value(&self, _y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..self.y_residual.len() {
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+            let yr = self.y_residual[i];
+            let wr = self.w_residual[i];
+            num += sw * yr * wr;
+            den += sw * wr * wr;
+        }
         if den.abs() < HESSIAN_FLOOR { 0.0 } else { num / den }
     }
 
     fn default_metric(&self) -> Metric {
         Metric::RootMeanSquaredError
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 
@@ -238,6 +267,21 @@ impl DMLEstimator {
         memory_limit: Option<f32>,
         stopping_rounds: Option<usize>,
     ) -> Result<Self, crate::errors::PerpetualError> {
+        if n_folds < 2 {
+            return Err(PerpetualError::InvalidParameter(
+                "n_folds".to_string(),
+                ">= 2".to_string(),
+                n_folds.to_string(),
+            ));
+        }
+        if !clip.is_finite() || clip <= 0.0 {
+            return Err(PerpetualError::InvalidParameter(
+                "clip".to_string(),
+                "> 0.0".to_string(),
+                clip.to_string(),
+            ));
+        }
+
         let effect_model = create_booster(
             budget,
             crate::objective::Objective::SquaredLoss, // Dummy objective initially
@@ -273,104 +317,112 @@ impl DMLEstimator {
     }
 
     pub fn fit(&mut self, x: &Matrix<f64>, w: &[f64], y: &[f64]) -> Result<(), crate::errors::PerpetualError> {
-        use rand::SeedableRng;
-        use rand::rngs::StdRng;
-        use rand::seq::SliceRandom;
-
         let n = x.rows;
+        if self.n_folds < 2 {
+            return Err(PerpetualError::InvalidParameter(
+                "n_folds".to_string(),
+                ">= 2".to_string(),
+                self.n_folds.to_string(),
+            ));
+        }
+        if !self.clip.is_finite() || self.clip <= 0.0 {
+            return Err(PerpetualError::InvalidParameter(
+                "clip".to_string(),
+                "> 0.0".to_string(),
+                self.clip.to_string(),
+            ));
+        }
+        if n < self.n_folds || w.len() != n || y.len() != n {
+            return Err(PerpetualError::InvalidParameter(
+                "rows".to_string(),
+                format!("x.rows == w.len() == y.len() >= n_folds ({})", self.n_folds),
+                format!("x.rows={n}, w.len={}, y.len={}", w.len(), y.len()),
+            ));
+        }
+
         let mut y_residual = vec![0.0; n];
         let mut w_residual = vec![0.0; n];
 
-        // Ensure reproducible shuffle if the base model has a seed
-        let mut rng = StdRng::seed_from_u64(self.effect_model.cfg.seed);
-        let mut indices: Vec<usize> = (0..n).collect();
-        indices.shuffle(&mut rng);
+        let is_binary_w = w.iter().all(|&wi| wi == 0.0 || wi == 1.0) && w.contains(&0.0) && w.contains(&1.0);
 
-        // Compute fold boundaries
-        let mut fold_sizes = vec![n / self.n_folds; self.n_folds];
-        for size in fold_sizes.iter_mut().take(n % self.n_folds) {
-            *size += 1;
-        }
+        let splits = if is_binary_w {
+            crate::causal::stratified_kfold_indices(w, self.n_folds, self.effect_model.cfg.seed)
+        } else {
+            kfold_indices(n, self.n_folds, self.effect_model.cfg.seed)
+        };
 
-        let mut current_offset = 0;
-        let mut test_indices_per_fold = Vec::with_capacity(self.n_folds);
-        for size in fold_sizes {
-            let end = current_offset + size;
-            let fold_idx = &indices[current_offset..end];
-            test_indices_per_fold.push(fold_idx.to_vec());
-            current_offset = end;
-        }
+        let mut base_template = self.effect_model.clone();
+        base_template.cfg.objective = crate::objective::Objective::SquaredLoss;
 
-        for fold_idx in 0..self.n_folds {
-            let test_idx = &test_indices_per_fold[fold_idx];
-            let mut train_idx = Vec::with_capacity(n - test_idx.len());
-            for (i, indices) in test_indices_per_fold.iter().enumerate().take(self.n_folds) {
-                if i != fold_idx {
-                    train_idx.extend_from_slice(indices);
-                }
-            }
+        let clip_val = 1.0 / self.clip;
 
-            // Extract train and test matrices
-            let get_subset = |target_indices: &[usize]| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-                let mut sub_x = Vec::with_capacity(target_indices.len() * x.cols);
-                let mut sub_y = Vec::with_capacity(target_indices.len());
-                let mut sub_w = Vec::with_capacity(target_indices.len());
-                for col in 0..x.cols {
-                    let col_data = &x.data[col * n..(col + 1) * n];
-                    for &i in target_indices {
-                        sub_x.push(col_data[i]);
-                    }
-                }
-                for &i in target_indices {
-                    sub_y.push(y[i]);
-                    sub_w.push(w[i]);
-                }
-                (sub_x, sub_y, sub_w)
-            };
-
-            let (train_x_data, train_y, train_w) = get_subset(&train_idx);
+        for (train_idx, test_idx) in &splits {
+            let train_x_data = subset_matrix_data(x, train_idx);
+            let train_y: Vec<f64> = train_idx.iter().map(|&i| y[i]).collect();
+            let train_w: Vec<f64> = train_idx.iter().map(|&i| w[i]).collect();
             let train_matrix = Matrix::new(&train_x_data, train_idx.len(), x.cols);
 
-            let (test_x_data, test_y, test_w) = get_subset(test_idx);
+            let test_x_data = subset_matrix_data(x, test_idx);
+            let test_y: Vec<f64> = test_idx.iter().map(|&i| y[i]).collect();
+            let test_w: Vec<f64> = test_idx.iter().map(|&i| w[i]).collect();
             let test_matrix = Matrix::new(&test_x_data, test_idx.len(), x.cols);
 
-            // Clone base booster for g(X) - outcome model
-            let mut g_model = self.effect_model.clone();
-            g_model.cfg.objective = crate::objective::Objective::SquaredLoss;
+            // Outcome nuisance g(X) = E[Y | X]
+            let mut g_model = base_template.clone();
             g_model.fit(&train_matrix, &train_y, None, None)?;
             let g_preds = g_model.predict(&test_matrix, true);
 
-            // Clone base booster for m(X) - treatment model
-            let mut m_model = self.effect_model.clone();
-            m_model.cfg.objective = crate::objective::Objective::SquaredLoss; // Assuming continuous treatment for now or just generic SquaredLoss
-            m_model.fit(&train_matrix, &train_w, None, None)?;
-            let m_preds = m_model.predict(&test_matrix, true);
+            // Treatment nuisance m(X) = E[W | X]
+            let fold_has_both_classes = is_binary_w && train_w.contains(&0.0) && train_w.contains(&1.0);
+            let m_preds = if fold_has_both_classes {
+                let mut m_model = base_template.clone();
+                m_model.cfg.objective = crate::objective::Objective::LogLoss;
+                m_model.fit(&train_matrix, &train_w, None, None)?;
+                let min_p = self.clip.min(0.49);
+                m_model
+                    .predict_proba(&test_matrix, true, false)
+                    .into_iter()
+                    .map(|p| p.clamp(min_p, 1.0 - min_p))
+                    .collect::<Vec<f64>>()
+            } else {
+                let mut m_model = base_template.clone();
+                m_model.fit(&train_matrix, &train_w, None, None)?;
+                m_model.predict(&test_matrix, true)
+            };
 
-            // Store residuals
             for (i, &original_idx) in test_idx.iter().enumerate() {
                 y_residual[original_idx] = test_y[i] - g_preds[i];
-                // Clip w residuals as per Python implementation
-                let mut w_res = test_w[i] - m_preds[i];
-                let clip_val = 1.0 / self.clip;
-                if w_res < -clip_val {
-                    w_res = -clip_val;
-                } else if w_res > clip_val {
-                    w_res = clip_val;
-                }
+                let w_res = (test_w[i] - m_preds[i]).clamp(-clip_val, clip_val);
                 w_residual[original_idx] = w_res;
             }
         }
 
-        // Fit Effect Model with DML Objective
+        // Cross-fitted out-of-fold theta_{(-k)}(X_i) for unbiased Neyman-orthogonal ATE & SE inference
+        // (Chernozhukov et al., 2018, Definition 3.2).
+        let mut theta_oof = vec![0.0; n];
+        for (train_idx, test_idx) in &splits {
+            let train_x_data = subset_matrix_data(x, train_idx);
+            let train_yr: Vec<f64> = train_idx.iter().map(|&i| y_residual[i]).collect();
+            let train_wr: Vec<f64> = train_idx.iter().map(|&i| w_residual[i]).collect();
+            let train_matrix = Matrix::new(&train_x_data, train_idx.len(), x.cols);
+
+            let test_x_data = subset_matrix_data(x, test_idx);
+            let test_matrix = Matrix::new(&test_x_data, test_idx.len(), x.cols);
+
+            let mut fold_effect = base_template.clone();
+            fold_effect.cfg.objective =
+                crate::objective::Objective::Custom(Arc::new(DMLObjective::new(train_yr.clone(), train_wr)));
+            fold_effect.fit(&train_matrix, &train_yr, None, None)?;
+            let preds = fold_effect.predict(&test_matrix, true);
+            for (i, &orig_idx) in test_idx.iter().enumerate() {
+                theta_oof[orig_idx] = preds[i];
+            }
+        }
+
+        // Fit final CATE Effect Model on all cross-fitted residuals for `predict(X)`.
         let dml_obj = DMLObjective::new(y_residual.clone(), w_residual.clone());
         self.effect_model.cfg.objective = crate::objective::Objective::Custom(Arc::new(dml_obj));
-        // We pass y_residual as the 'y' array, though the custom objective inside uses its own
         self.effect_model.fit(x, &y_residual, None, None)?;
-
-        // ATE Inference using the Neyman-orthogonal DML influence function
-        // (Chernozhukov et al., 2018):
-        //   psi_i = theta_hat(X_i) - ATE + w_res_i * (y_res_i - theta_hat(X_i) * w_res_i) / E[w_res^2]
-        let theta_hat = self.effect_model.predict(x, true);
 
         let j_denom: f64 = w_residual.iter().map(|&wr| wr * wr).sum::<f64>() / (n as f64);
         let mut pseudo_ate = Vec::with_capacity(n);
@@ -378,12 +430,12 @@ impl DMLEstimator {
             for i in 0..n {
                 let wr = w_residual[i];
                 let yr = y_residual[i];
-                let theta = theta_hat[i];
+                let theta = theta_oof[i];
                 let ortho_correction = wr * (yr - theta * wr) / j_denom;
                 pseudo_ate.push(theta + ortho_correction);
             }
         } else {
-            pseudo_ate.extend_from_slice(&theta_hat[..n]);
+            pseudo_ate.extend_from_slice(&theta_oof[..n]);
         }
 
         self.ate = pseudo_ate.iter().sum::<f64>() / (n as f64);

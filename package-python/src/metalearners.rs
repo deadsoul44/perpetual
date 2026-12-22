@@ -68,6 +68,7 @@ impl SLearner {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_x: PyReadonlyArray1<f64>,
         x_rows: usize,
         x_cols: usize,
@@ -78,7 +79,8 @@ impl SLearner {
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
         let w_slice = w.as_slice()?;
         let y_slice = y.as_slice()?;
-        to_value_error(self.inner.fit(&x, w_slice, y_slice))?;
+        let inner = &mut self.inner;
+        to_value_error(py.detach(|| inner.fit(&x, w_slice, y_slice)))?;
         Ok(())
     }
 
@@ -91,7 +93,8 @@ impl SLearner {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_x_slice = flat_x.as_slice()?;
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
-        let preds = self.inner.predict(&x);
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(&x));
         Ok(preds.into_pyarray(py))
     }
 
@@ -159,6 +162,7 @@ impl TLearner {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_x: PyReadonlyArray1<f64>,
         x_rows: usize,
         x_cols: usize,
@@ -169,7 +173,8 @@ impl TLearner {
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
         let w_slice = w.as_slice()?;
         let y_slice = y.as_slice()?;
-        to_value_error(self.inner.fit(&x, w_slice, y_slice))?;
+        let inner = &mut self.inner;
+        to_value_error(py.detach(|| inner.fit(&x, w_slice, y_slice)))?;
         Ok(())
     }
 
@@ -182,7 +187,8 @@ impl TLearner {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_x_slice = flat_x.as_slice()?;
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
-        let preds = self.inner.predict(&x);
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(&x));
         Ok(preds.into_pyarray(py))
     }
 
@@ -270,6 +276,7 @@ impl XLearner {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_x: PyReadonlyArray1<f64>,
         x_rows: usize,
         x_cols: usize,
@@ -280,7 +287,8 @@ impl XLearner {
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
         let w_slice = w.as_slice()?;
         let y_slice = y.as_slice()?;
-        to_value_error(self.inner.fit(&x, w_slice, y_slice))?;
+        let inner = &mut self.inner;
+        to_value_error(py.detach(|| inner.fit(&x, w_slice, y_slice)))?;
         Ok(())
     }
 
@@ -293,7 +301,8 @@ impl XLearner {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_x_slice = flat_x.as_slice()?;
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
-        let preds = self.inner.predict(&x);
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(&x));
         Ok(preds.into_pyarray(py))
     }
 
@@ -382,6 +391,7 @@ impl DRLearner {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_x: PyReadonlyArray1<f64>,
         x_rows: usize,
         x_cols: usize,
@@ -392,7 +402,8 @@ impl DRLearner {
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
         let w_slice = w.as_slice()?;
         let y_slice = y.as_slice()?;
-        to_value_error(self.inner.fit(&x, w_slice, y_slice))?;
+        let inner = &mut self.inner;
+        to_value_error(py.detach(|| inner.fit(&x, w_slice, y_slice)))?;
         Ok(())
     }
 
@@ -405,7 +416,8 @@ impl DRLearner {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_x_slice = flat_x.as_slice()?;
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
-        let preds = self.inner.predict(&x);
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(&x));
         Ok(preds.into_pyarray(py))
     }
 
@@ -477,6 +489,7 @@ impl DMLEstimator {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_x: PyReadonlyArray1<f64>,
         x_rows: usize,
         x_cols: usize,
@@ -487,7 +500,8 @@ impl DMLEstimator {
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
         let w_slice = w.as_slice()?;
         let y_slice = y.as_slice()?;
-        to_value_error(self.inner.fit(&x, w_slice, y_slice))?;
+        let inner = &mut self.inner;
+        to_value_error(py.detach(|| inner.fit(&x, w_slice, y_slice)))?;
         Ok(())
     }
 
@@ -500,7 +514,8 @@ impl DMLEstimator {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_x_slice = flat_x.as_slice()?;
         let x = Matrix::new(flat_x_slice, x_rows, x_cols);
-        let preds = self.inner.predict(&x);
+        let inner = &self.inner;
+        let preds = py.detach(|| inner.predict(&x));
         Ok(preds.into_pyarray(py))
     }
 

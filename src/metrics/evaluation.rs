@@ -85,6 +85,7 @@ impl FromStr for Metric {
             "LogLoss" => Ok(Metric::LogLoss),
             "RootMeanSquaredLogError" => Ok(Metric::RootMeanSquaredLogError),
             "RootMeanSquaredError" => Ok(Metric::RootMeanSquaredError),
+            "QuantileLoss" => Ok(Metric::QuantileLoss),
 
             // TODO: also parse gain scheme?
             "NDCG" => Ok(Metric::NDCG {
@@ -133,8 +134,44 @@ pub fn metric_callables(metric_type: &Metric) -> (MetricFn, bool) {
             regression::QuantileLossMetric::maximize(),
         ),
 
-        // TODO: decide if and/or how to do this
-        Metric::NDCG { k: _k, gain: _gain } => (ranking::NDCGMetric::calculate_metric, ranking::NDCGMetric::maximize()),
+        Metric::NDCG { k, gain } => {
+            let func: MetricFn = match (k, gain) {
+                (None, GainScheme::Burges) => ranking::ndcg_burges_full,
+                (None, GainScheme::Jarvelin) => ranking::ndcg_jarvelin_full,
+                (Some(1), GainScheme::Burges) => ranking::ndcg_burges_at::<1>,
+                (Some(3), GainScheme::Burges) => ranking::ndcg_burges_at::<3>,
+                (Some(5), GainScheme::Burges) => ranking::ndcg_burges_at::<5>,
+                (Some(10), GainScheme::Burges) => ranking::ndcg_burges_at::<10>,
+                (Some(20), GainScheme::Burges) => ranking::ndcg_burges_at::<20>,
+                (Some(1), GainScheme::Jarvelin) => ranking::ndcg_jarvelin_at::<1>,
+                (Some(3), GainScheme::Jarvelin) => ranking::ndcg_jarvelin_at::<3>,
+                (Some(5), GainScheme::Jarvelin) => ranking::ndcg_jarvelin_at::<5>,
+                (Some(10), GainScheme::Jarvelin) => ranking::ndcg_jarvelin_at::<10>,
+                (Some(20), GainScheme::Jarvelin) => ranking::ndcg_jarvelin_at::<20>,
+                (Some(_), GainScheme::Burges) => ranking::ndcg_burges_full,
+                (Some(_), GainScheme::Jarvelin) => ranking::ndcg_jarvelin_full,
+            };
+            (func, ranking::NDCGMetric::maximize())
+        }
+    }
+}
+
+/// Evaluate any [`Metric`] (including arbitrary `NDCG { k, gain }` cutoffs) without
+/// losing `k` or `gain` parameters through a stateless function pointer.
+pub fn evaluate_metric(
+    metric_type: &Metric,
+    y: &[f64],
+    yhat: &[f64],
+    sample_weight: &[f64],
+    group: &[u64],
+    alpha: Option<f32>,
+) -> (f64, bool) {
+    match metric_type {
+        Metric::NDCG { k, gain } => (ranking::ndcg_at_k_metric(y, yhat, sample_weight, group, *k, gain), true),
+        other => {
+            let (func, maximize) = metric_callables(other);
+            (func(y, yhat, sample_weight, group, alpha), maximize)
+        }
     }
 }
 
@@ -381,6 +418,7 @@ mod tests {
         assert!(Metric::from_str("LogLoss").is_ok());
         assert!(Metric::from_str("RootMeanSquaredLogError").is_ok());
         assert!(Metric::from_str("RootMeanSquaredError").is_ok());
+        assert!(Metric::from_str("QuantileLoss").is_ok());
         assert!(Metric::from_str("NDCG").is_ok());
         assert!(Metric::from_str("NDCG@5").is_ok());
         assert!(Metric::from_str("InvalidMetric").is_err());

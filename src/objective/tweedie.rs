@@ -18,32 +18,43 @@ impl Default for TweedieLoss {
     }
 }
 
+const EXP_CLAMP_F64: f64 = 30.0;
+const EXP_CLAMP_F32: f32 = 30.0;
+const MIN_HESS: f32 = 1e-8;
+
+#[inline]
+fn tweedie_loss_raw(y: f64, yhat: f64, p: f64) -> f64 {
+    let term1 = 1.0 - p;
+    let term2 = 2.0 - p;
+    let pt1 = if term1.abs() < 1e-12 {
+        -y * yhat
+    } else {
+        -y * (term1 * yhat).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() / term1
+    };
+    let pt2 = if term2.abs() < 1e-12 {
+        yhat
+    } else {
+        (term2 * yhat).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp() / term2
+    };
+    pt1 + pt2
+}
+
 impl ObjectiveFunction for TweedieLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
         let p = self.p.unwrap_or(1.5);
-        let term1 = 1.0 - p;
-        let term2 = 2.0 - p;
 
         match sample_weight {
             Some(sample_weight) => y
                 .iter()
                 .zip(yhat)
                 .zip(sample_weight)
-                .map(|((y_, yhat_), w_)| {
-                    let pt1 = -*y_ * (term1 * *yhat_).exp() / term1;
-                    let pt2 = (term2 * *yhat_).exp() / term2;
-                    (w_ * (pt1 + pt2)) as f32
-                })
+                .map(|((&y_, &yhat_), &w_)| (w_ * tweedie_loss_raw(y_, yhat_, p)) as f32)
                 .collect(),
             None => y
                 .iter()
                 .zip(yhat)
-                .map(|(y_, yhat_)| {
-                    let pt1 = -*y_ * (term1 * *yhat_).exp() / term1;
-                    let pt2 = (term2 * *yhat_).exp() / term2;
-                    (pt1 + pt2) as f32
-                })
+                .map(|(&y_, &yhat_)| tweedie_loss_raw(y_, yhat_, p) as f32)
                 .collect(),
         }
     }
@@ -70,11 +81,11 @@ impl ObjectiveFunction for TweedieLoss {
                     let yhat_val = yhat[i] as f32;
                     let w_val = w[i] as f32;
 
-                    let exp_term1 = (term1 * yhat_val).exp();
-                    let exp_term2 = (term2 * yhat_val).exp();
+                    let exp_term1 = (term1 * yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
+                    let exp_term2 = (term2 * yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
 
                     g.push((exp_term2 - y_val * exp_term1) * w_val);
-                    h.push((term2 * exp_term2 - term1 * y_val * exp_term1) * w_val);
+                    h.push((term2 * exp_term2 - term1 * y_val * exp_term1).max(MIN_HESS) * w_val);
                 }
                 (g, Some(h))
             }
@@ -83,11 +94,11 @@ impl ObjectiveFunction for TweedieLoss {
                     let y_val = y[i] as f32;
                     let yhat_val = yhat[i] as f32;
 
-                    let exp_term1 = (term1 * yhat_val).exp();
-                    let exp_term2 = (term2 * yhat_val).exp();
+                    let exp_term1 = (term1 * yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
+                    let exp_term2 = (term2 * yhat_val).clamp(-EXP_CLAMP_F32, EXP_CLAMP_F32).exp();
 
                     g.push(exp_term2 - y_val * exp_term1);
-                    h.push(term2 * exp_term2 - term1 * y_val * exp_term1);
+                    h.push((term2 * exp_term2 - term1 * y_val * exp_term1).max(MIN_HESS));
                 }
                 (g, Some(h))
             }
@@ -96,6 +107,9 @@ impl ObjectiveFunction for TweedieLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
         let mean_y = match sample_weight {
             Some(w) => {
                 let mut ytot: f64 = 0.;
@@ -104,7 +118,7 @@ impl ObjectiveFunction for TweedieLoss {
                     ytot += w[i] * y[i];
                     ntot += w[i];
                 }
-                ytot / ntot
+                if ntot <= 0.0 { 0.0 } else { ytot / ntot }
             }
             None => {
                 let ytot = fast_sum(y);
@@ -161,31 +175,31 @@ impl ObjectiveFunction for TweedieLoss {
                     let yi = y[i];
                     let yhi = yhat[i];
                     let wi = w[i];
-                    let exp1 = (term1 * yhi).exp();
-                    let exp2 = (term2 * yhi).exp();
+                    let exp1 = (term1 * yhi).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp();
+                    let exp2 = (term2 * yhi).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp();
                     let exp1_32 = exp1 as f32;
                     let exp2_32 = exp2 as f32;
                     let y32 = yi as f32;
                     let w32 = wi as f32;
 
                     grad[i] = (exp2_32 - y32 * exp1_32) * w32;
-                    h[i] = (t2_32 * exp2_32 - t1_32 * y32 * exp1_32) * w32;
-                    loss[i] = (wi * (-yi * exp1 / term1 + exp2 / term2)) as f32;
+                    h[i] = (t2_32 * exp2_32 - t1_32 * y32 * exp1_32).max(MIN_HESS) * w32;
+                    loss[i] = (wi * tweedie_loss_raw(yi, yhi, p)) as f32;
                 }
             }
             None => {
                 for i in 0..len {
                     let yi = y[i];
                     let yhi = yhat[i];
-                    let exp1 = (term1 * yhi).exp();
-                    let exp2 = (term2 * yhi).exp();
+                    let exp1 = (term1 * yhi).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp();
+                    let exp2 = (term2 * yhi).clamp(-EXP_CLAMP_F64, EXP_CLAMP_F64).exp();
                     let exp1_32 = exp1 as f32;
                     let exp2_32 = exp2 as f32;
                     let y32 = yi as f32;
 
                     grad[i] = exp2_32 - y32 * exp1_32;
-                    h[i] = t2_32 * exp2_32 - t1_32 * y32 * exp1_32;
-                    loss[i] = (-yi * exp1 / term1 + exp2 / term2) as f32;
+                    h[i] = (t2_32 * exp2_32 - t1_32 * y32 * exp1_32).max(MIN_HESS);
+                    loss[i] = tweedie_loss_raw(yi, yhi, p) as f32;
                 }
             }
         }
@@ -200,13 +214,7 @@ impl TweedieLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
         let p = self.p.unwrap_or(1.5);
-        let term1 = 1.0 - p;
-        let term2 = 2.0 - p;
-
-        let pt1 = -y * (term1 * yhat).exp() / term1;
-        let pt2 = (term2 * yhat).exp() / term2;
-        let l = pt1 + pt2;
-
+        let l = tweedie_loss_raw(y, yhat, p);
         match sample_weight {
             Some(w) => (l * w) as f32,
             None => l as f32,

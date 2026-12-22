@@ -49,9 +49,22 @@ impl PerpetualBooster {
             }
         }
 
-        self.trees.retain(|t| t.nodes.len() > 1);
+        self.drop_stump_trees();
 
         Ok(())
+    }
+
+    /// Remove single-node (root-only) trees from the ensemble, folding their
+    /// constant contribution into `base_score` so predictions are preserved.
+    fn drop_stump_trees(&mut self) {
+        for t in &self.trees {
+            if t.nodes.len() == 1
+                && let Some(r) = t.nodes.first().filter(|n| !n.is_tombstone())
+            {
+                self.base_score += r.weight_value as f64;
+            }
+        }
+        self.trees.retain(|t| t.nodes.len() > 1);
     }
 
     /// Prepare the model for pruning by updating bias and node weights online.
@@ -63,23 +76,17 @@ impl PerpetualBooster {
         sample_weight: Option<&[f64]>,
         group: Option<&[u64]>,
     ) -> Result<Vec<f64>, PerpetualError> {
-        // 1. Update bias (base_score) to match current data distribution.
-        // This is critical for continual learning where the mean might drift.
-        // If we don't update bias, trees waste capacity fixing the intercept.
-        let current_base_score = self.cfg.objective.initial_value(y, sample_weight, group);
-        if !current_base_score.is_nan() && !current_base_score.is_infinite() {
-            let delta = current_base_score - self.base_score;
-            self.base_score = current_base_score;
-
-            // If we have trees, we must subtract delta from the existing predictions
-            // to keep the total model output consistent.
-            // We subtract delta from every leaf of the first tree.
-            if let Some(first_tree) = self.trees.get_mut(0) {
-                for node in first_tree.nodes.values_mut() {
-                    if node.is_leaf {
-                        node.weight_value -= delta as f32;
-                    }
-                }
+        // 1. With no trees, the bias is the whole model: refit it on the new data.
+        //
+        // When trees exist we deliberately leave `base_score` untouched. Shifting the
+        // bias and compensating on the leaves of the first tree only (as was done
+        // previously) left the internal nodes of that tree inconsistent and corrupted
+        // the gradient recovery in `update_nodes_online`. Any intercept drift is
+        // instead absorbed by the online refit of the node weights below.
+        if self.trees.is_empty() {
+            let current_base_score = self.cfg.objective.initial_value(y, sample_weight, group);
+            if current_base_score.is_finite() {
+                self.base_score = current_base_score;
             }
         }
 
@@ -106,6 +113,7 @@ impl PerpetualBooster {
         let objective_fn = &self.cfg.objective;
         let mut yhat = self.predict(data, true);
         let missing = &self.cfg.missing;
+        let constraints = self.cfg.monotone_constraints.clone().unwrap_or_default();
         // Use HESSIAN_EPS for stability/regularization (consistent with training)
         let lambda = HESSIAN_EPS as f64;
 
@@ -122,7 +130,7 @@ impl PerpetualBooster {
                         // Ideally we'd avoid the repeated hash lookups, but we need the tree structure.
                         // Optimization: For deep trees, this is still O(depth) map lookups.
                         // But parallelizing over rows creates N threads doing this.
-                        let node = &tree.nodes[&idx];
+                        let node = &tree.nodes[idx];
                         if node.is_leaf {
                             weight = node.weight_value as f64;
                             break;
@@ -213,15 +221,12 @@ impl PerpetualBooster {
 
             // 4. Propagate stats bottom-up to populate internal nodes
             // This part is fast (proportional to nodes, not data samples), so we keep it serial.
-            let mut nodes_sorted: Vec<usize> = tree.nodes.keys().copied().collect();
-            nodes_sorted.sort_unstable_by(|a, b| b.cmp(a)); // Descending num (Children before Parents)
-
             // We need a mutable map to store the AGGREGATED stats (including propagated ones).
             // Initialize with the leaf stats we just computed.
             let mut aggregated_stats = node_stats;
 
-            for num in nodes_sorted {
-                if let Some(node) = tree.nodes.get(&num) {
+            for num in (0..tree.nodes.len()).rev() {
+                if let Some(node) = tree.nodes.get(num).filter(|n| !n.is_tombstone()) {
                     if node.is_leaf {
                         continue;
                     }
@@ -249,7 +254,7 @@ impl PerpetualBooster {
             // 5. Update weights for ALL nodes using History + Batch
             for (nid, (g_batch, h_batch)) in aggregated_stats {
                 // Iterate over aggregated_stats
-                if let Some(node) = tree.nodes.get_mut(&nid) {
+                if let Some(node) = tree.nodes.get_mut(nid).filter(|n| !n.is_tombstone()) {
                     // Recover history
                     let h_old = node.hessian_sum as f64;
                     let w_old = node.weight_value as f64;
@@ -272,11 +277,17 @@ impl PerpetualBooster {
                 }
             }
 
+            // 5b. Re-impose monotone constraints, which the independent per-node
+            // refits above can violate.
+            if !constraints.is_empty() {
+                enforce_monotone_bounds(tree, &constraints, 0, f32::NEG_INFINITY, f32::INFINITY);
+            }
+
             // 6. Add back predictions (using updated leaf weights) for next tree
             // Parallel update of yhat using the leaf indices and the *new* weights from the tree.
             // Since tree.nodes is read-only here (we just updated it), we can access it in parallel.
             yhat.par_iter_mut().zip(leaf_map.par_iter()).for_each(|(y_val, &nid)| {
-                if let Some(node) = tree.nodes.get(&nid) {
+                if let Some(node) = tree.nodes.get(nid).filter(|n| !n.is_tombstone()) {
                     *y_val += node.weight_value as f64;
                 }
             });
@@ -322,7 +333,7 @@ impl PerpetualBooster {
             }
         }
 
-        self.trees.retain(|t| t.nodes.len() > 1);
+        self.drop_stump_trees();
         Ok(())
     }
 
@@ -363,13 +374,92 @@ impl PerpetualBooster {
             }
         }
 
-        self.trees.retain(|t| t.nodes.len() > 1);
+        self.drop_stump_trees();
 
         Ok(())
     }
 }
 
 impl Tree {
+    /// Per-node `(sum_loss, count, sum_sq_loss)` over `data.index`, where the loss
+    /// of a row at node `k` is evaluated as if `k` were the leaf the row lands in.
+    ///
+    /// Row-separable objectives accumulate directly along each row's path with no
+    /// per-node allocations. Coupled objectives (ranking groups, batch objectives)
+    /// cannot be evaluated row by row, so for every node the full-batch loss is
+    /// computed with only that node's rows moved to the node's weight.
+    #[allow(clippy::too_many_arguments)]
+    pub fn node_loss_stats(
+        &self,
+        data: &Matrix<f64>,
+        missing: &f64,
+        objective_fn: &Objective,
+        yhat_others: &[f64],
+        y: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+    ) -> HashMap<usize, (f32, usize, f32)> {
+        let mut stats: HashMap<usize, (f32, usize, f32)> = HashMap::with_capacity(self.nodes.len());
+        let coupled = group.is_some() || objective_fn.requires_batch_evaluation();
+        objective_fn.sync_adaptive_delta(y, yhat_others);
+
+        if !coupled {
+            for &row in &data.index {
+                let sw_row = sample_weight.map(|sw| sw[row]);
+                let mut idx = 0;
+                loop {
+                    let node = &self.nodes[idx];
+                    let l = objective_fn.loss_single(y[row], node.weight_value as f64 + yhat_others[row], sw_row);
+                    let e = stats.entry(idx).or_insert((0.0, 0, 0.0));
+                    e.0 += l;
+                    e.1 += 1;
+                    e.2 += l * l;
+                    if node.is_leaf {
+                        break;
+                    }
+                    idx = node.get_child_idx(data.get(row, node.split_feature), missing);
+                }
+            }
+            return stats;
+        }
+
+        // Coupled objective: collect rows per node and the current full prediction.
+        let mut node_rows: HashMap<usize, Vec<usize>> = HashMap::with_capacity(self.nodes.len());
+        let mut base: Vec<f64> = yhat_others.to_vec();
+        for &row in &data.index {
+            let mut idx = 0;
+            loop {
+                let node = &self.nodes[idx];
+                node_rows.entry(idx).or_default().push(row);
+                if node.is_leaf {
+                    base[row] += node.weight_value as f64;
+                    break;
+                }
+                idx = node.get_child_idx(data.get(row, node.split_feature), missing);
+            }
+        }
+        let mut cand = base.clone();
+        for (&k, rows) in &node_rows {
+            let w = self.nodes[k].weight_value as f64;
+            for &r in rows {
+                cand[r] = yhat_others[r] + w;
+            }
+            let losses = objective_fn.loss(y, &cand, sample_weight, group);
+            let mut e = (0.0f32, 0usize, 0.0f32);
+            for &r in rows {
+                let l = losses[r];
+                e.0 += l;
+                e.1 += 1;
+                e.2 += l * l;
+            }
+            stats.insert(k, e);
+            for &r in rows {
+                cand[r] = base[r];
+            }
+        }
+        stats
+    }
+
     /// Top-down prune using per-sample loss
     #[allow(clippy::too_many_arguments)]
     pub fn prune(
@@ -384,33 +474,17 @@ impl Tree {
         yhat_others: &[f64],
     ) {
         // Calculate loss for every node as if it were a leaf.
-        let mut node_losses: HashMap<usize, Vec<f32>> = self.nodes.keys().map(|&k| (k, Vec::new())).collect();
-
-        for &i in &data.index {
-            self.predict_loss(
-                data,
-                i,
-                missing,
-                objective_fn,
-                yhat_others,
-                &mut node_losses,
-                y,
-                sample_weight,
-                group,
-            );
-        }
-
-        // Aggregate total loss for each node
-        let node_loss_sums: HashMap<usize, f32> = node_losses
+        let node_loss_sums: HashMap<usize, f32> = self
+            .node_loss_stats(data, missing, objective_fn, yhat_others, y, sample_weight, group)
             .into_iter()
-            .map(|(k, v)| (k, v.iter().sum::<f32>()))
+            .map(|(k, (s, _, _))| (k, s))
             .collect();
 
         let mut unchecked = Vec::new();
         unchecked.push(0);
         while let Some(idx) = unchecked.pop() {
             let (is_leaf, left, right, has_missing, missing_node) = {
-                let node = &self.nodes[&idx];
+                let node = &self.nodes[idx];
                 (
                     node.is_leaf,
                     node.left_child,
@@ -448,7 +522,7 @@ impl Tree {
                 if has_missing {
                     self.remove_children(missing_node);
                 }
-                self.nodes.get_mut(&idx).unwrap().is_leaf = true;
+                self.nodes[idx].is_leaf = true;
             } else {
                 // Keep the split, check children
                 unchecked.push(left);
@@ -481,7 +555,7 @@ impl Tree {
         let row_group = group.map(|_| &single_group[..]);
         let mut idx = 0;
         loop {
-            let node = &self.nodes[&idx];
+            let node = &self.nodes[idx];
             let yhat_row = node.weight_value as f64 + yhat_others[row];
             let loss = if use_single {
                 objective_fn.loss_single(y[row], yhat_row, sw_row)
@@ -510,26 +584,10 @@ impl Tree {
         group: Option<&[u64]>,
         yhat_others: &[f64],
     ) {
-        let mut node_losses: HashMap<usize, Vec<f32>> = self.nodes.keys().map(|&k| (k, Vec::new())).collect();
-
-        for &i in &data.index {
-            self.predict_loss(
-                data,
-                i,
-                missing,
-                objective_fn,
-                yhat_others,
-                &mut node_losses,
-                y,
-                sample_weight,
-                group,
-            );
-        }
-
-        let node_stats: HashMap<usize, (f32, usize)> = node_losses
+        let node_stats: HashMap<usize, (f32, usize)> = self
+            .node_loss_stats(data, missing, objective_fn, yhat_others, y, sample_weight, group)
             .into_iter()
-            .filter(|(_, v)| !v.is_empty()) // Only keep nodes with samples
-            .map(|(k, v)| (k, (v.iter().sum::<f32>(), v.len())))
+            .map(|(k, (s, c, _))| (k, (s, c)))
             .collect();
 
         // Current subtree stats map.
@@ -538,12 +596,9 @@ impl Tree {
 
         // Get all nodes sorted by num descending (children always have higher num than parents)
         // to ensure bottom-up traversal
-        let mut nodes_sorted: Vec<usize> = self.nodes.keys().copied().collect();
-        nodes_sorted.sort_unstable_by(|a, b| b.cmp(a)); // Descending num
-
-        for num in nodes_sorted {
+        for num in (0..self.nodes.len()).rev() {
             let (is_leaf, left, right, has_missing, missing_node) = {
-                if let Some(node) = self.nodes.get(&num) {
+                if let Some(node) = self.nodes.get(num).filter(|n| !n.is_tombstone()) {
                     (
                         node.is_leaf,
                         node.left_child,
@@ -596,7 +651,7 @@ impl Tree {
             // If Loss(Self) <= Loss(Children), prune.
             if node_avg_loss <= children_avg_loss {
                 // Prune
-                self.nodes.get_mut(&num).unwrap().is_leaf = true;
+                self.nodes[num].is_leaf = true;
                 self.remove_children(left);
                 self.remove_children(right);
                 if has_missing {
@@ -628,46 +683,17 @@ impl Tree {
         group: Option<&[u64]>,
         yhat_others: &[f64],
     ) {
-        // Calculate loss for every node as if it were a leaf.
-        let mut node_losses: HashMap<usize, Vec<f32>> = self.nodes.keys().map(|&k| (k, Vec::new())).collect();
-
-        for &i in &data.index {
-            self.predict_loss(
-                data,
-                i,
-                missing,
-                objective_fn,
-                yhat_others,
-                &mut node_losses,
-                y,
-                sample_weight,
-                group,
-            );
-        }
-
         // Stats for each node if it were a leaf
         // (sum_loss, count, sum_sq_loss)
-        let node_stats: HashMap<usize, (f32, usize, f32)> = node_losses
-            .into_iter()
-            .filter(|(_, v)| !v.is_empty())
-            .map(|(k, v)| {
-                let sum: f32 = v.iter().sum();
-                let cnt = v.len();
-                let sum_sq: f32 = v.iter().map(|&x| x * x).sum();
-                (k, (sum, cnt, sum_sq))
-            })
-            .collect();
+        let node_stats = self.node_loss_stats(data, missing, objective_fn, yhat_others, y, sample_weight, group);
 
         // Subtree stats (initialized with node stats, will be updated during merge)
         let mut subtree_stats = node_stats.clone();
 
         // Get all nodes sorted by num descending (children always have higher num than parents)
-        let mut nodes_sorted: Vec<usize> = self.nodes.keys().copied().collect();
-        nodes_sorted.sort_unstable_by(|a, b| b.cmp(a)); // Descending num
-
-        for num in nodes_sorted {
+        for num in (0..self.nodes.len()).rev() {
             let (is_leaf, left, right, has_missing, missing_node) = {
-                if let Some(node) = self.nodes.get(&num) {
+                if let Some(node) = self.nodes.get(num).filter(|n| !n.is_tombstone()) {
                     (
                         node.is_leaf,
                         node.left_child,
@@ -722,7 +748,7 @@ impl Tree {
             };
 
             // Metrics if we prune to this node (make it a leaf)
-            let (node_sum, node_cnt, _) = node_stats.get(&num).copied().unwrap_or((0.0f32, 0, 0.0f32));
+            let (node_sum, node_cnt, node_sum_sq) = node_stats.get(&num).copied().unwrap_or((0.0f32, 0, 0.0f32));
 
             if node_cnt == 0 && children_cnt == 0 {
                 // No data coverage. Keep structure.
@@ -741,7 +767,7 @@ impl Tree {
             // essentially acting as a noise filter without destroying model capacity.
             if node_avg <= (children_avg + 0.05 * children_se) {
                 // Prune
-                self.nodes.get_mut(&num).unwrap().is_leaf = true;
+                self.nodes[num].is_leaf = true;
                 self.remove_children(left);
                 self.remove_children(right);
                 if has_missing {
@@ -749,7 +775,7 @@ impl Tree {
                 }
 
                 // Update subtree stats to be this node's stats
-                subtree_stats.insert(num, (node_sum, node_cnt, 0.0f32));
+                subtree_stats.insert(num, (node_sum, node_cnt, node_sum_sq));
             } else {
                 // Keep
                 subtree_stats.insert(num, (children_sum, children_cnt, children_sum_sq));
@@ -757,6 +783,82 @@ impl Tree {
         }
 
         self.refresh_metadata();
+    }
+}
+
+/// Re-impose monotone constraints on a tree after its weights were refit.
+///
+/// Walks the tree top-down carrying `[lower, upper]` bounds exactly like the
+/// training-time splitter: every weight is clamped to its bounds, a violating
+/// pair of children on a constrained split is collapsed to its hessian-weighted
+/// mean, and the midpoint of the children bounds the two subtrees.
+fn enforce_monotone_bounds(
+    tree: &mut Tree,
+    constraints: &crate::constraints::ConstraintMap,
+    idx: usize,
+    lower: f32,
+    upper: f32,
+) {
+    use crate::constraints::Constraint;
+    let (is_leaf, feature, left, right, has_missing, missing_node) =
+        match tree.nodes.get_mut(idx).filter(|n| !n.is_tombstone()) {
+            Some(node) => {
+                node.weight_value = node.weight_value.clamp(lower, upper);
+                (
+                    node.is_leaf,
+                    node.split_feature,
+                    node.left_child,
+                    node.right_child,
+                    node.has_missing_branch(),
+                    node.missing_node,
+                )
+            }
+            None => return,
+        };
+    if is_leaf {
+        return;
+    }
+    let constraint = constraints.get(&feature).copied().unwrap_or(Constraint::Unconstrained);
+    let (mut lb_l, mut ub_l, mut lb_r, mut ub_r) = (lower, upper, lower, upper);
+    if !matches!(constraint, Constraint::Unconstrained)
+        && let (Some(l), Some(r)) = (
+            tree.nodes.get(left).filter(|n| !n.is_tombstone()),
+            tree.nodes.get(right).filter(|n| !n.is_tombstone()),
+        )
+    {
+        let (mut wl, mut wr) = (l.weight_value.clamp(lower, upper), r.weight_value.clamp(lower, upper));
+        let violated = match constraint {
+            Constraint::Positive => wl > wr,
+            Constraint::Negative => wl < wr,
+            Constraint::Unconstrained => false,
+        };
+        if violated {
+            let (hl, hr) = (l.hessian_sum.max(0.0), r.hessian_sum.max(0.0));
+            let mean = if hl + hr > 0.0 {
+                (wl * hl + wr * hr) / (hl + hr)
+            } else {
+                0.5 * (wl + wr)
+            };
+            wl = mean;
+            wr = mean;
+        }
+        let mid = 0.5 * (wl + wr);
+        match constraint {
+            Constraint::Positive => {
+                ub_l = mid;
+                lb_r = mid;
+            }
+            Constraint::Negative => {
+                lb_l = mid;
+                ub_r = mid;
+            }
+            Constraint::Unconstrained => {}
+        }
+    }
+    enforce_monotone_bounds(tree, constraints, left, lb_l, ub_l);
+    enforce_monotone_bounds(tree, constraints, right, lb_r, ub_r);
+    if has_missing {
+        enforce_monotone_bounds(tree, constraints, missing_node, lower, upper);
     }
 }
 

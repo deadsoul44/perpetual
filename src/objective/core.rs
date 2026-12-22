@@ -108,6 +108,12 @@ pub trait ObjectiveFunction: Send + Sync {
     fn requires_batch_evaluation(&self) -> bool {
         true
     }
+
+    /// Downcast hook enabling lossless serialization of built-in stateful objectives
+    /// (`RLearnerObjective`, `DMLObjective`, `FairnessObjective`, `PolicyObjective`).
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 }
 
 /// The Objective function to minimize during training.
@@ -176,12 +182,46 @@ pub enum Objective {
 
 mod objective_custom_serde {
     use super::*;
+    use crate::causal::{
+        dml::DMLObjective, fairness::FairnessObjective, objective::RLearnerObjective, policy::PolicyObjective,
+    };
     use serde::{Deserializer, Serializer};
 
-    pub fn serialize<S>(_: &Arc<dyn ObjectiveFunction>, s: S) -> Result<S::Ok, S::Error>
+    #[allow(clippy::upper_case_acronyms)]
+    #[derive(Serialize, Deserialize)]
+    enum BuiltinCustomObjective {
+        RLearner(RLearnerObjective),
+        DML(DMLObjective),
+        Fairness(FairnessObjective),
+        Policy(PolicyObjective),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum CustomObjectiveWire {
+        Builtin(BuiltinCustomObjective),
+        #[allow(dead_code)]
+        Legacy(String),
+    }
+
+    pub fn serialize<S>(obj: &Arc<dyn ObjectiveFunction>, s: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
+        if let Some(any) = obj.as_any() {
+            if let Some(r) = any.downcast_ref::<RLearnerObjective>() {
+                return BuiltinCustomObjective::RLearner(r.clone()).serialize(s);
+            }
+            if let Some(dml) = any.downcast_ref::<DMLObjective>() {
+                return BuiltinCustomObjective::DML(dml.clone()).serialize(s);
+            }
+            if let Some(fair) = any.downcast_ref::<FairnessObjective>() {
+                return BuiltinCustomObjective::Fairness(fair.clone()).serialize(s);
+            }
+            if let Some(pol) = any.downcast_ref::<PolicyObjective>() {
+                return BuiltinCustomObjective::Policy(pol.clone()).serialize(s);
+            }
+        }
         s.serialize_str("Custom")
     }
 
@@ -189,8 +229,13 @@ mod objective_custom_serde {
     where
         D: Deserializer<'de>,
     {
-        let _: String = Deserialize::deserialize(d)?;
-        Ok(Arc::new(SquaredLoss::default()))
+        match CustomObjectiveWire::deserialize(d)? {
+            CustomObjectiveWire::Builtin(BuiltinCustomObjective::RLearner(r)) => Ok(Arc::new(r)),
+            CustomObjectiveWire::Builtin(BuiltinCustomObjective::DML(dml)) => Ok(Arc::new(dml)),
+            CustomObjectiveWire::Builtin(BuiltinCustomObjective::Fairness(fair)) => Ok(Arc::new(fair)),
+            CustomObjectiveWire::Builtin(BuiltinCustomObjective::Policy(pol)) => Ok(Arc::new(pol)),
+            CustomObjectiveWire::Legacy(_) => Ok(Arc::new(SquaredLoss::default())),
+        }
     }
 }
 
@@ -200,6 +245,69 @@ impl Objective {
         T: ObjectiveFunction + 'static,
     {
         Objective::Custom(Arc::new(objective))
+    }
+
+    /// Synchronize the thread-local adaptive `delta` cache when using `AdaptiveHuberLoss`
+    /// before evaluating `loss_single` inside tree growth or pruning.
+    #[inline]
+    pub(crate) fn sync_adaptive_delta(&self, y: &[f64], yhat: &[f64]) {
+        if let Objective::AdaptiveHuberLoss { quantile } = self {
+            let _ = crate::objective::adaptive_huber_loss::adaptive_delta(y, yhat, quantile.unwrap_or(0.5));
+        }
+    }
+
+    /// For piece-wise linear objectives (`QuantileLoss`, `AbsoluteLoss`, `MapeLoss`) whose
+    /// pseudo-hessian `h = 1` does not capture residual scale, compute the exact unscaled
+    /// leaf/node step minimizing the objective on `node_indices` (`r_i = y_i - yhat_i`).
+    #[inline]
+    pub(crate) fn optimal_node_step(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        node_indices: &[usize],
+        scratch: &mut Vec<f64>,
+        weighted_scratch: &mut Vec<(f64, f64)>,
+    ) -> Option<f32> {
+        if node_indices.is_empty() {
+            return None;
+        }
+        match self {
+            Objective::QuantileLoss { quantile } => {
+                let q = quantile.unwrap_or(0.5);
+                Some(compute_residual_quantile(
+                    y,
+                    yhat,
+                    sample_weight,
+                    node_indices,
+                    q,
+                    false,
+                    scratch,
+                    weighted_scratch,
+                ) as f32)
+            }
+            Objective::AbsoluteLoss => Some(compute_residual_quantile(
+                y,
+                yhat,
+                sample_weight,
+                node_indices,
+                0.5,
+                false,
+                scratch,
+                weighted_scratch,
+            ) as f32),
+            Objective::MapeLoss => Some(compute_residual_quantile(
+                y,
+                yhat,
+                sample_weight,
+                node_indices,
+                0.5,
+                true,
+                scratch,
+                weighted_scratch,
+            ) as f32),
+            _ => None,
+        }
     }
 
     /// Per-sample loss for a single observation (no heap allocation).
@@ -332,6 +440,66 @@ impl ObjectiveFunction for Objective {
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_residual_quantile(
+    y: &[f64],
+    yhat: &[f64],
+    sample_weight: Option<&[f64]>,
+    node_indices: &[usize],
+    q: f64,
+    mape_scale: bool,
+    scratch: &mut Vec<f64>,
+    weighted_scratch: &mut Vec<(f64, f64)>,
+) -> f64 {
+    if !mape_scale && sample_weight.is_none() {
+        scratch.clear();
+        scratch.extend(node_indices.iter().map(|&i| y[i] - yhat[i]));
+        let m = scratch.len();
+        let k = ((m as f64 * q).ceil() as usize).saturating_sub(1).min(m - 1);
+        let (_, &mut val, _) = scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+        return val;
+    }
+
+    weighted_scratch.clear();
+    let eps = 1e-4_f64;
+    match (sample_weight, mape_scale) {
+        (Some(sw), true) => {
+            weighted_scratch.extend(
+                node_indices
+                    .iter()
+                    .map(|&i| (y[i] - yhat[i], sw[i].max(0.0) / y[i].abs().max(eps))),
+            );
+        }
+        (None, true) => {
+            weighted_scratch.extend(
+                node_indices
+                    .iter()
+                    .map(|&i| (y[i] - yhat[i], 1.0 / y[i].abs().max(eps))),
+            );
+        }
+        (Some(sw), false) => {
+            weighted_scratch.extend(node_indices.iter().map(|&i| (y[i] - yhat[i], sw[i].max(0.0))));
+        }
+        (None, false) => unreachable!(),
+    }
+
+    weighted_scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total_w: f64 = weighted_scratch.iter().map(|&(_, wi)| wi).sum();
+    if total_w <= 0.0 {
+        return weighted_scratch[weighted_scratch.len() / 2].0;
+    }
+    let target_w = total_w * q;
+    let mut cum_w = 0.0;
+    for &(ri, wi) in weighted_scratch.iter() {
+        cum_w += wi;
+        if cum_w >= target_w {
+            return ri;
+        }
+    }
+    weighted_scratch.last().unwrap().0
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -371,13 +539,12 @@ mod test {
         assert_eq!(objective_function.initial_value(Y, None, None), 0.0);
 
         let all_ones = vec![1.0; 6];
-        assert_eq!(Objective::LogLoss.initial_value(&all_ones, None, None), f64::INFINITY);
+        let hi = Objective::LogLoss.initial_value(&all_ones, None, None);
+        assert!(hi.is_finite() && hi > 15.0);
 
         let all_zeros = vec![0.0; 6];
-        assert_eq!(
-            Objective::LogLoss.initial_value(&all_zeros, None, None),
-            f64::NEG_INFINITY
-        );
+        let lo = Objective::LogLoss.initial_value(&all_zeros, None, None);
+        assert!(lo.is_finite() && lo < -15.0);
 
         let mixed = &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0];
         let expected = f64::ln(2.0 / 4.0);

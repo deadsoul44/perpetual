@@ -3,7 +3,7 @@
 
 [package]
 name = "perpetual_r"
-version = "2.6.2"
+version = "2.7.0"
 edition = "2021"
 
 [lib]

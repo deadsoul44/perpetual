@@ -51,34 +51,28 @@ impl RLearnerObjective {
 }
 
 impl ObjectiveFunction for RLearnerObjective {
-    fn loss(&self, y: &[f64], yhat: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
-        // L_i = ( (y_i - mu_i) - tau_i * (w_i - p_i) )^2
-        y.iter()
-            .zip(yhat.iter())
-            .zip(self.treatment.iter())
-            .zip(self.outcome_predicted.iter())
-            .zip(self.treatment_predicted.iter())
-            .map(|((((y_i, tau_i), w_i), mu_i), p_i)| {
-                let y_res = y_i - mu_i;
-                let p_clipped = p_i.clamp(PROPENSITY_CLIP_MIN, PROPENSITY_CLIP_MAX);
-                let w_res = w_i - p_clipped;
-                let diff = y_res - tau_i * w_res;
-                (diff * diff) as f32
-            })
-            .collect()
+    fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
+        // L_i = 0.5 * ( (y_i - mu_i) - tau_i * (w_i - p_i) )^2
+        let n = y.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let y_res = y[i] - self.outcome_predicted[i];
+            let p_clipped = self.treatment_predicted[i].clamp(PROPENSITY_CLIP_MIN, PROPENSITY_CLIP_MAX);
+            let w_res = self.treatment[i] - p_clipped;
+            let diff = y_res - yhat[i] * w_res;
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+            out.push((0.5 * diff * diff * sw) as f32);
+        }
+        out
     }
 
     fn gradient(
         &self,
         y: &[f64],
         yhat: &[f64],
-        _sample_weight: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
         _group: Option<&[u64]>,
     ) -> (Vec<f32>, Option<Vec<f32>>) {
-        // L = ( (y - \mu) - \tau * (w - p) )^2
-        // dL/dtau = -2 * (w - p) * ( (y - \mu) - \tau * (w - p) )
-        // d^2L/dtau^2 = 2 * (w - p)^2
-
         let n = y.len();
         let mut grad = Vec::with_capacity(n);
         let mut hess = Vec::with_capacity(n);
@@ -88,13 +82,13 @@ impl ObjectiveFunction for RLearnerObjective {
             let p_clipped = self.treatment_predicted[i].clamp(PROPENSITY_CLIP_MIN, PROPENSITY_CLIP_MAX);
             let w_res = self.treatment[i] - p_clipped;
             let tau = yhat[i];
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
 
             // Derivative of 0.5 * ((y-mu) - tau*(w-p))^2 w.r.t. tau:
             //   g = -(w-p) * ((y-mu) - tau*(w-p))
-            //     = -w_res * y_res + tau * w_res^2
             //   h = (w-p)^2
-            let g = -w_res * y_res + tau * w_res * w_res;
-            let h = (w_res * w_res).max(HESSIAN_FLOOR);
+            let g = (-w_res * y_res + tau * w_res * w_res) * sw;
+            let h = ((w_res * w_res) * sw).max(HESSIAN_FLOOR);
 
             grad.push(g as f32);
             hess.push(h as f32);
@@ -103,21 +97,54 @@ impl ObjectiveFunction for RLearnerObjective {
         (grad, Some(hess))
     }
 
-    fn initial_value(&self, y: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
-        // OLS-style initial estimate for tau: sum(y_res * w_res) / sum(w_res^2)
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let n = y.len();
+        let h_buf = hess.get_or_insert_with(|| vec![0.0; n]);
+        if h_buf.len() != n {
+            h_buf.resize(n, 0.0);
+        }
+        for i in 0..n {
+            let y_res = y[i] - self.outcome_predicted[i];
+            let p_clipped = self.treatment_predicted[i].clamp(PROPENSITY_CLIP_MIN, PROPENSITY_CLIP_MAX);
+            let w_res = self.treatment[i] - p_clipped;
+            let tau = yhat[i];
+            let diff = y_res - tau * w_res;
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+
+            grad[i] = (-w_res * diff * sw) as f32;
+            h_buf[i] = ((w_res * w_res) * sw).max(HESSIAN_FLOOR) as f32;
+            loss[i] = (0.5 * diff * diff * sw) as f32;
+        }
+    }
+
+    fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
         let mut num = 0.0;
         let mut den = 0.0;
         for (i, y_i) in y.iter().enumerate() {
             let y_res = y_i - self.outcome_predicted[i];
             let p_clipped = self.treatment_predicted[i].clamp(PROPENSITY_CLIP_MIN, PROPENSITY_CLIP_MAX);
             let w_res = self.treatment[i] - p_clipped;
-            num += y_res * w_res;
-            den += w_res * w_res;
+            let sw = sample_weight.map_or(1.0, |w| w[i]);
+            num += sw * y_res * w_res;
+            den += sw * w_res * w_res;
         }
         if den.abs() < HESSIAN_FLOOR { 0.0 } else { num / den }
     }
 
     fn default_metric(&self) -> Metric {
         Metric::RootMeanSquaredError
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }

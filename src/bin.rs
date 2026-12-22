@@ -1,20 +1,20 @@
 //! Bin
 //!
 //! This module defines the `Bin` struct and related utilities for handling binned data.
-//! Each bin stores statistics (gradient and hessian) for a specific feature split point.
-use std::{cell::UnsafeCell, cmp::Ordering};
+//! Each bin stores folded gradient, hessian, and count statistics across the 5 virtual folds.
+use std::cmp::Ordering;
 
+use crate::constants::HESSIAN_EPS;
 use crate::data::FloatData;
 
 use serde::{Deserialize, Serialize};
 
-/// Struct to hold the information of a given bin.
-#[derive(Debug, Deserialize, Serialize, Clone, Copy)]
+/// Struct to hold the folded histogram statistics of a given bin (60 bytes, 4-byte aligned).
+///
+/// Bin index (`0..n_bins`) and cut values are stored per-feature in `JaggedMatrix<f64>` rather
+/// than duplicated inside every `Bin` across thousands of pre-allocated arena nodes.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default)]
 pub struct Bin {
-    /// The bin number or index.
-    pub num: u16,
-    /// The split value for this bin.
-    pub cut_value: f64,
     /// The folded gradient statistics.
     pub g_folded: [f32; 5],
     /// The folded hessian statistics.
@@ -25,34 +25,41 @@ pub struct Bin {
 
 impl Bin {
     /// Create an empty bin with constant hessian.
-    pub fn empty_const_hess(num: u16, cut_value: f64) -> Self {
+    #[inline]
+    pub fn empty_const_hess() -> Self {
         Bin {
-            num,
-            cut_value,
-            g_folded: [f32::ZERO; 5],
-            h_folded: [f32::ZERO; 5],
-            counts: [0; 5],
-        }
-    }
-    /// Create an empty bin.
-    pub fn empty(num: u16, cut_value: f64) -> Self {
-        Bin {
-            num,
-            cut_value,
             g_folded: [f32::ZERO; 5],
             h_folded: [f32::ZERO; 5],
             counts: [0; 5],
         }
     }
 
+    /// Create an empty bin.
+    #[inline]
+    pub fn empty() -> Self {
+        Bin {
+            g_folded: [f32::ZERO; 5],
+            h_folded: [f32::ZERO; 5],
+            counts: [0; 5],
+        }
+    }
+
+    /// Reset all statistics in this bin to zero.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.g_folded = [f32::ZERO; 5];
+        self.h_folded = [f32::ZERO; 5];
+        self.counts = [0; 5];
+    }
+
     /// # Safety
     /// Updates a `Bin` by subtracting the values of another `Bin` from a parent `Bin`.
+    #[inline]
     pub unsafe fn from_parent_child(root_bin: *mut Bin, child_bin: *mut Bin, update_bin: *mut Bin) {
         unsafe {
             let rb = root_bin.as_ref().unwrap_unchecked();
             let cb = child_bin.as_ref().unwrap_unchecked();
             let ub = update_bin.as_mut().unwrap_unchecked();
-            // Fused loop: update g_folded, h_folded, counts in a single pass per fold
             for j in 0..5 {
                 *ub.g_folded.get_unchecked_mut(j) = rb.g_folded.get_unchecked(j) - cb.g_folded.get_unchecked(j);
                 *ub.h_folded.get_unchecked_mut(j) = rb.h_folded.get_unchecked(j) - cb.h_folded.get_unchecked(j);
@@ -61,27 +68,9 @@ impl Bin {
         }
     }
 
-    /// Updates a `Bin` by subtracting the values of two other `Bin`s from a parent `Bin`.
-    /// This operation is performed on the `g_folded`, `counts`, and `h_folded` fields.
-    ///
-    /// # Arguments
-    ///
-    /// * `root_bin`: A mutable raw pointer to the parent `Bin`.
-    /// * `first_bin`: A mutable raw pointer to the first child `Bin`.
-    /// * `second_bin`: A mutable raw pointer to the second child `Bin`.
-    /// * `update_bin`: A mutable raw pointer to the `Bin` that will be updated.
-    ///
     /// # Safety
-    ///
-    /// This function is unsafe because it dereferences raw pointers (`*mut Bin`).
-    /// The caller must ensure the following conditions are met to avoid undefined behavior:
-    ///
-    /// * All pointers (`root_bin`, `first_bin`, `second_bin`, `update_bin`) must be
-    ///   **valid** and **non-null**.
-    /// * The memory pointed to by each of these pointers must be **valid** for reads
-    ///   and writes (for `update_bin`).
-    /// * The data structures (`g_folded`, `counts`, `h_folded`) within the `Bin`s
-    ///   must be in a valid state for the operations being performed.
+    /// Updates a `Bin` by subtracting two children `Bin`s from a parent `Bin`.
+    #[inline]
     pub unsafe fn from_parent_two_children(
         root_bin: *mut Bin,
         first_bin: *mut Bin,
@@ -105,43 +94,35 @@ impl Bin {
     }
 }
 
-/// Sort categorical bins by their bin number.
-pub fn sort_cat_bins_by_num(histogram: &mut [&UnsafeCell<Bin>]) {
-    unsafe {
-        histogram.sort_unstable_by_key(|bin| bin.get().as_ref().unwrap().num);
-    }
+/// Sort categorical `(bin_num, cut_value, &Bin)` entries by their bin number.
+pub fn sort_cat_bins_by_num(histogram: &mut [(u16, f64, &Bin)]) {
+    histogram.sort_unstable_by_key(|entry| entry.0);
 }
 
-/// Sort categorical bins by their statistics (gradient/hessian or gradient/count).
-pub fn sort_cat_bins_by_stat(histogram: &mut [&UnsafeCell<Bin>], is_const_hess: bool) {
-    unsafe {
-        if is_const_hess {
-            histogram.sort_unstable_by(|bin1, bin2| {
-                let b1 = bin1.get().as_ref().unwrap();
-                let b2 = bin2.get().as_ref().unwrap();
-                if b1.num == 0 {
-                    return Ordering::Less;
-                } else if b2.num == 0 {
-                    return Ordering::Greater;
-                }
-                let div1: f32 = b1.g_folded.iter().sum::<f32>() / b1.counts.iter().sum::<u32>() as f32;
-                let div2: f32 = b2.g_folded.iter().sum::<f32>() / b2.counts.iter().sum::<u32>() as f32;
-                div2.total_cmp(&div1)
-            });
-        } else {
-            histogram.sort_unstable_by(|bin1, bin2| {
-                let b1 = bin1.get().as_ref().unwrap();
-                let b2 = bin2.get().as_ref().unwrap();
-                if b1.num == 0 {
-                    return Ordering::Less;
-                } else if b2.num == 0 {
-                    return Ordering::Greater;
-                }
-                let div1: f32 = b1.g_folded.iter().sum::<f32>() / b1.h_folded.iter().sum::<f32>();
-                let div2: f32 = b2.g_folded.iter().sum::<f32>() / b2.h_folded.iter().sum::<f32>();
-                div2.total_cmp(&div1)
-            });
-        }
+/// Sort categorical `(bin_num, cut_value, &Bin)` entries by full-node Fisher statistics.
+pub fn sort_cat_bins_by_stat(histogram: &mut [(u16, f64, &Bin)], is_const_hess: bool) {
+    if is_const_hess {
+        histogram.sort_unstable_by(|&(n1, _, b1), &(n2, _, b2)| {
+            if n1 == 0 {
+                return Ordering::Less;
+            } else if n2 == 0 {
+                return Ordering::Greater;
+            }
+            let div1: f32 = b1.g_folded.iter().sum::<f32>() / (b1.counts.iter().sum::<u32>() as f32 + HESSIAN_EPS);
+            let div2: f32 = b2.g_folded.iter().sum::<f32>() / (b2.counts.iter().sum::<u32>() as f32 + HESSIAN_EPS);
+            div2.total_cmp(&div1)
+        });
+    } else {
+        histogram.sort_unstable_by(|&(n1, _, b1), &(n2, _, b2)| {
+            if n1 == 0 {
+                return Ordering::Less;
+            } else if n2 == 0 {
+                return Ordering::Greater;
+            }
+            let div1: f32 = b1.g_folded.iter().sum::<f32>() / (b1.h_folded.iter().sum::<f32>() + HESSIAN_EPS);
+            let div2: f32 = b2.g_folded.iter().sum::<f32>() / (b2.h_folded.iter().sum::<f32>() + HESSIAN_EPS);
+            div2.total_cmp(&div1)
+        });
     }
 }
 
@@ -151,11 +132,11 @@ mod tests {
 
     #[test]
     fn test_bin() {
-        let mut root_bin = Bin::empty_const_hess(0, 0.0);
+        let mut root_bin = Bin::empty_const_hess();
         root_bin.counts = [10, 10, 10, 10, 10];
-        let mut child_bin = Bin::empty_const_hess(1, 0.0);
+        let mut child_bin = Bin::empty_const_hess();
         child_bin.counts = [9, 8, 7, 6, 5];
-        let mut update_bin = Bin::empty_const_hess(2, 0.0);
+        let mut update_bin = Bin::empty_const_hess();
         unsafe {
             Bin::from_parent_child(
                 &mut root_bin as *mut Bin,
@@ -164,23 +145,24 @@ mod tests {
             )
         };
         assert!(update_bin.counts == [1, 2, 3, 4, 5]);
+        assert_eq!(std::mem::size_of::<Bin>(), 60);
     }
 
     #[test]
     fn test_from_parent_two_children() {
-        let mut root = Bin::empty(0, 0.0);
+        let mut root = Bin::empty();
         root.g_folded = [10.0, 20.0, 30.0, 40.0, 50.0];
         root.h_folded = [5.0, 5.0, 5.0, 5.0, 5.0];
         root.counts = [100, 100, 100, 100, 100];
-        let mut c1 = Bin::empty(1, 0.0);
+        let mut c1 = Bin::empty();
         c1.g_folded = [3.0, 6.0, 9.0, 12.0, 15.0];
         c1.h_folded = [1.0, 1.0, 1.0, 1.0, 1.0];
         c1.counts = [30, 30, 30, 30, 30];
-        let mut c2 = Bin::empty(2, 0.0);
+        let mut c2 = Bin::empty();
         c2.g_folded = [2.0, 4.0, 6.0, 8.0, 10.0];
         c2.h_folded = [1.0, 2.0, 1.0, 2.0, 1.0];
         c2.counts = [20, 20, 20, 20, 20];
-        let mut update = Bin::empty(3, 0.0);
+        let mut update = Bin::empty();
         unsafe {
             Bin::from_parent_two_children(
                 &mut root as *mut Bin,
@@ -196,56 +178,45 @@ mod tests {
 
     #[test]
     fn test_sort_cat_bins_by_num() {
-        let b1 = Bin::empty_const_hess(3, 0.0);
-        let b2 = Bin::empty_const_hess(1, 0.0);
-        let b3 = Bin::empty_const_hess(2, 0.0);
-        let c1 = UnsafeCell::new(b1);
-        let c2 = UnsafeCell::new(b2);
-        let c3 = UnsafeCell::new(b3);
-        let mut hist: Vec<&UnsafeCell<Bin>> = vec![&c1, &c2, &c3];
+        let b1 = Bin::empty_const_hess();
+        let b2 = Bin::empty_const_hess();
+        let b3 = Bin::empty_const_hess();
+        let mut hist: Vec<(u16, f64, &Bin)> = vec![(3, 3.0, &b1), (1, 1.0, &b2), (2, 2.0, &b3)];
         sort_cat_bins_by_num(&mut hist);
-        unsafe {
-            assert_eq!(hist[0].get().as_ref().unwrap().num, 1);
-            assert_eq!(hist[1].get().as_ref().unwrap().num, 2);
-            assert_eq!(hist[2].get().as_ref().unwrap().num, 3);
-        }
+        assert_eq!(hist[0].0, 1);
+        assert_eq!(hist[1].0, 2);
+        assert_eq!(hist[2].0, 3);
     }
 
     #[test]
     fn test_sort_cat_bins_by_stat_const_hess() {
-        let b0 = Bin::empty_const_hess(0, 0.0); // num=0, always first
-        let mut b1 = Bin::empty_const_hess(1, 0.0);
+        let b0 = Bin::empty_const_hess();
+        let mut b1 = Bin::empty_const_hess();
         b1.g_folded = [1.0; 5];
-        b1.counts = [10; 5]; // g/c = 0.1
-        let mut b2 = Bin::empty_const_hess(2, 0.0);
+        b1.counts = [10; 5];
+        let mut b2 = Bin::empty_const_hess();
         b2.g_folded = [5.0; 5];
-        b2.counts = [10; 5]; // g/c = 0.5
-        let c0 = UnsafeCell::new(b0);
-        let c1 = UnsafeCell::new(b1);
-        let c2 = UnsafeCell::new(b2);
-        let mut hist: Vec<&UnsafeCell<Bin>> = vec![&c2, &c0, &c1];
+        b2.counts = [10; 5];
+        let mut hist: Vec<(u16, f64, &Bin)> = vec![(2, 2.0, &b2), (0, f64::NAN, &b0), (1, 1.0, &b1)];
         sort_cat_bins_by_stat(&mut hist, true);
-        unsafe {
-            assert_eq!(hist[0].get().as_ref().unwrap().num, 0); // num=0 always first
-        }
+        assert_eq!(hist[0].0, 0);
+        assert_eq!(hist[1].0, 2);
+        assert_eq!(hist[2].0, 1);
     }
 
     #[test]
     fn test_sort_cat_bins_by_stat_non_const() {
-        let b0 = Bin::empty(0, 0.0); // num=0, always first
-        let mut b1 = Bin::empty(1, 0.0);
+        let b0 = Bin::empty();
+        let mut b1 = Bin::empty();
         b1.g_folded = [1.0; 5];
-        b1.h_folded = [10.0; 5]; // g/h = 0.1
-        let mut b2 = Bin::empty(2, 0.0);
+        b1.h_folded = [10.0; 5];
+        let mut b2 = Bin::empty();
         b2.g_folded = [5.0; 5];
-        b2.h_folded = [10.0; 5]; // g/h = 0.5
-        let c0 = UnsafeCell::new(b0);
-        let c1 = UnsafeCell::new(b1);
-        let c2 = UnsafeCell::new(b2);
-        let mut hist: Vec<&UnsafeCell<Bin>> = vec![&c2, &c0, &c1];
+        b2.h_folded = [10.0; 5];
+        let mut hist: Vec<(u16, f64, &Bin)> = vec![(2, 2.0, &b2), (0, f64::NAN, &b0), (1, 1.0, &b1)];
         sort_cat_bins_by_stat(&mut hist, false);
-        unsafe {
-            assert_eq!(hist[0].get().as_ref().unwrap().num, 0); // num=0 always first
-        }
+        assert_eq!(hist[0].0, 0);
+        assert_eq!(hist[1].0, 2);
+        assert_eq!(hist[2].0, 1);
     }
 }

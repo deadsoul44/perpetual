@@ -5,10 +5,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+use crate::binning::{bin_columnar_matrix, bin_matrix};
 use crate::booster::config::MissingNodeTreatment;
 use crate::booster::config::*;
+use crate::booster::core::{SharedFitContext, build_thread_pool};
 use crate::constraints::ConstraintMap;
 use crate::errors::PerpetualError;
+use crate::histogram::HistogramArena;
 use crate::objective::Objective;
 use crate::{ColumnarMatrix, Matrix, PerpetualBooster};
 
@@ -160,7 +163,10 @@ impl MultiOutputBooster {
         if y.cols != self.n_boosters || y.data.len() != y.rows * y.cols {
             return Err(PerpetualError::InvalidParameter(
                 "y".to_string(),
-                format!("{} columns, one per booster, with {} rows each", self.n_boosters, y.rows),
+                format!(
+                    "{} columns, one per booster, with {} rows each",
+                    self.n_boosters, y.rows
+                ),
                 format!("{} values in total", y.data.len()),
             ));
         }
@@ -176,8 +182,37 @@ impl MultiOutputBooster {
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
         self.validate_targets(y)?;
-        for i in 0..self.n_boosters {
-            self.boosters[i].fit(data, y.get_col(i), sample_weight, group)?;
+        // Bin the features, build the thread pool, and allocate the histogram arena
+        // once and reuse them across all `n_boosters` sub-boosters.
+        if self.n_boosters > 1 {
+            let b = &self.boosters[0];
+            b.validate_parameters()?;
+            let pool = build_thread_pool(b.cfg.num_threads)?;
+            let do_bin = || {
+                bin_matrix(
+                    data,
+                    sample_weight,
+                    b.cfg.max_bin,
+                    b.cfg.missing,
+                    b.cfg.categorical_features.as_ref(),
+                )
+            };
+            let binned = if pool.current_num_threads() > 1 {
+                pool.install(do_bin)?
+            } else {
+                do_bin()?
+            };
+            let mut arena: Option<HistogramArena> = None;
+            let mut ctx = SharedFitContext {
+                pool: &pool,
+                binned_data: &binned,
+                arena: &mut arena,
+            };
+            for i in 0..self.n_boosters {
+                self.boosters[i].fit_with_bins(data, y.get_col(i), sample_weight, group, Some(&mut ctx))?;
+            }
+        } else {
+            self.boosters[0].fit(data, y.get_col(0), sample_weight, group)?;
         }
         Ok(())
     }
@@ -191,8 +226,37 @@ impl MultiOutputBooster {
         group: Option<&[u64]>,
     ) -> Result<(), PerpetualError> {
         self.validate_targets(y)?;
-        for i in 0..self.n_boosters {
-            self.boosters[i].fit_columnar(data, y.get_col(i), sample_weight, group)?;
+        // Bin the features, build the thread pool, and allocate the histogram arena
+        // once and reuse them across all `n_boosters` sub-boosters.
+        if self.n_boosters > 1 {
+            let b = &self.boosters[0];
+            b.validate_parameters()?;
+            let pool = build_thread_pool(b.cfg.num_threads)?;
+            let do_bin = || {
+                bin_columnar_matrix(
+                    data,
+                    sample_weight,
+                    b.cfg.max_bin,
+                    b.cfg.missing,
+                    b.cfg.categorical_features.as_ref(),
+                )
+            };
+            let binned = if pool.current_num_threads() > 1 {
+                pool.install(do_bin)?
+            } else {
+                do_bin()?
+            };
+            let mut arena: Option<HistogramArena> = None;
+            let mut ctx = SharedFitContext {
+                pool: &pool,
+                binned_data: &binned,
+                arena: &mut arena,
+            };
+            for i in 0..self.n_boosters {
+                self.boosters[i].fit_columnar_with_bins(data, y.get_col(i), sample_weight, group, Some(&mut ctx))?;
+            }
+        } else {
+            self.boosters[0].fit_columnar(data, y.get_col(0), sample_weight, group)?;
         }
         Ok(())
     }

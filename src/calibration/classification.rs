@@ -1,9 +1,8 @@
 use crate::booster::config::CalibrationMethod;
+use crate::calibration::base::conformal_quantile;
 use crate::errors::PerpetualError;
-use crate::utils::percentiles;
 use crate::{ColumnarMatrix, Matrix, PerpetualBooster};
 use std::collections::HashMap;
-use std::convert::TryInto;
 
 impl PerpetualBooster {
     /// Calibrate the booster for classification tasks.
@@ -22,18 +21,23 @@ impl PerpetualBooster {
         method: CalibrationMethod,
         data_cal: (&Matrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
-        // Always fit Isotonic Calibrator for probability calibration
+        if !self.cfg.save_node_stats && !matches!(method, CalibrationMethod::Conformal) {
+            return Err(PerpetualError::InvalidParameter(
+                "save_node_stats".to_string(),
+                "true".to_string(),
+                "false".to_string(),
+            ));
+        }
         let (x_cal, y_cal, _) = data_cal;
 
-        // Temporarily set the method to the requested one so get_calibration_scores uses it
-        // (Though it is passed as argument, get_calibration_scores reads from self.cfg)
+        self.cal_models.clear();
+        self.cal_params.clear();
         self.cfg.calibration_method = method;
 
-        // Calculate scores using the method-specific logic
-        let scores = self.get_calibration_scores(x_cal, false);
-        self.isotonic_calibrator = Some(crate::calibration::isotonic::IsotonicCalibrator::new(&scores, y_cal));
+        // Isotonic regression maps raw predicted probabilities [0, 1] monotonically to empirical class rates.
+        let raw_probs = self.predict_proba(x_cal, false, false);
+        self.isotonic_calibrator = Some(crate::calibration::isotonic::IsotonicCalibrator::new(&raw_probs, y_cal));
 
-        // self.cfg.calibration_method is already set above, but let's confirm logic flow
         match method {
             CalibrationMethod::Conformal => self.calibrate_classification_conformal(data_cal),
             CalibrationMethod::WeightVariance => self.calibrate_classification_weight_variance(data_cal),
@@ -53,13 +57,21 @@ impl PerpetualBooster {
         method: CalibrationMethod,
         data_cal: (&ColumnarMatrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
-        // Always fit Isotonic Calibrator for probability calibration
+        if !self.cfg.save_node_stats && !matches!(method, CalibrationMethod::Conformal) {
+            return Err(PerpetualError::InvalidParameter(
+                "save_node_stats".to_string(),
+                "true".to_string(),
+                "false".to_string(),
+            ));
+        }
         let (x_cal, y_cal, _) = data_cal;
 
+        self.cal_models.clear();
+        self.cal_params.clear();
         self.cfg.calibration_method = method;
 
-        let scores = self.get_calibration_scores_columnar(x_cal, false);
-        self.isotonic_calibrator = Some(crate::calibration::isotonic::IsotonicCalibrator::new(&scores, y_cal));
+        let raw_probs = self.predict_proba_columnar(x_cal, false, false);
+        self.isotonic_calibrator = Some(crate::calibration::isotonic::IsotonicCalibrator::new(&raw_probs, y_cal));
 
         match method {
             CalibrationMethod::Conformal => self.calibrate_classification_conformal_columnar(data_cal),
@@ -74,7 +86,7 @@ impl PerpetualBooster {
         data_cal: (&Matrix<f64>, &[f64], &[f64]),
     ) -> Result<(), PerpetualError> {
         let (x_cal, y_cal, alpha_vec) = data_cal;
-        let probs = self.predict_proba(x_cal, false, false); // Raw probabilities are used for finding score thresholds
+        let probs = self.predict_proba(x_cal, false, false);
 
         // Non-conformity scores: 1 - p(y)
         let mut scores = Vec::with_capacity(y_cal.len());
@@ -85,12 +97,8 @@ impl PerpetualBooster {
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            // (1-alpha) quantile with finite sample correction
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -110,11 +118,8 @@ impl PerpetualBooster {
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -129,25 +134,20 @@ impl PerpetualBooster {
         let mut scores = Vec::with_capacity(y_cal.len());
 
         for (i, row) in fold_weights.iter().enumerate() {
-            let log_odds: Vec<f64> = row.to_vec();
-            let fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+            let fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
 
             let mean_p = fold_probs.iter().sum::<f64>() / 5.0;
             let std_p = (fold_probs.iter().map(|&p| (p - mean_p).powi(2)).sum::<f64>() / 5.0).sqrt();
             let sigma = std_p.max(1e-6);
 
             let y = y_cal[i];
-            let p = mean_p;
-            let raw_score = if y > 0.5 { 1.0 - p } else { p };
+            let raw_score = if y > 0.5 { 1.0 - mean_p } else { mean_p };
             scores.push(raw_score / sigma);
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -161,25 +161,20 @@ impl PerpetualBooster {
         let mut scores = Vec::with_capacity(y_cal.len());
 
         for (i, row) in fold_weights.iter().enumerate() {
-            let log_odds: Vec<f64> = row.to_vec();
-            let fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+            let fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
 
             let mean_p = fold_probs.iter().sum::<f64>() / 5.0;
             let std_p = (fold_probs.iter().map(|&p| (p - mean_p).powi(2)).sum::<f64>() / 5.0).sqrt();
             let sigma = std_p.max(1e-6);
 
             let y = y_cal[i];
-            let p = mean_p;
-            let raw_score = if y > 0.5 { 1.0 - p } else { p };
+            let raw_score = if y > 0.5 { 1.0 - mean_p } else { mean_p };
             scores.push(raw_score / sigma);
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -194,8 +189,7 @@ impl PerpetualBooster {
         let mut scores = Vec::with_capacity(y_cal.len());
 
         for (i, row) in fold_weights.iter().enumerate() {
-            let log_odds: Vec<f64> = row.to_vec();
-            let fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+            let fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
 
             let min_p = fold_probs.iter().copied().fold(f64::INFINITY, f64::min);
             let max_p = fold_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -208,11 +202,8 @@ impl PerpetualBooster {
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -226,8 +217,7 @@ impl PerpetualBooster {
         let mut scores = Vec::with_capacity(y_cal.len());
 
         for (i, row) in fold_weights.iter().enumerate() {
-            let log_odds: Vec<f64> = row.to_vec();
-            let fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+            let fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
 
             let min_p = fold_probs.iter().copied().fold(f64::INFINITY, f64::min);
             let max_p = fold_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -240,11 +230,8 @@ impl PerpetualBooster {
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -257,31 +244,22 @@ impl PerpetualBooster {
         let stat_q = [0.0, 0.25, 0.5, 0.75, 1.0];
 
         for (i, row) in fold_weights.iter().enumerate() {
-            let log_odds: Vec<f64> = row.to_vec();
-            // Convert fold log-odds to probabilities
-            let mut fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+            let mut fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
             fold_probs.sort_by(|a, b| a.total_cmp(b));
 
-            // Calculate spread using GRP interpolation
-            // We use spread between effectively min and max (or high/low quantiles)
-            // Here we use the full range estimate from GRP interpolation logic
-            let fold_probs_arr: [f64; 5] = fold_probs.clone().try_into().unwrap();
-            let p_low = self.grp_interp(0.0, &fold_probs_arr, &stat_q);
-            let p_high = self.grp_interp(1.0, &fold_probs_arr, &stat_q);
+            let p_low = self.grp_interp(0.0, &fold_probs, &stat_q);
+            let p_high = self.grp_interp(1.0, &fold_probs, &stat_q);
             let spread = (p_high - p_low).max(1e-6);
 
             let y = y_cal[i];
-            let p = fold_probs.iter().sum::<f64>() / 5.0; // Mean probability
+            let p = fold_probs.iter().sum::<f64>() / 5.0;
             let raw_score = if y > 0.5 { 1.0 - p } else { p };
             scores.push(raw_score / spread);
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
@@ -296,13 +274,11 @@ impl PerpetualBooster {
         let stat_q = [0.0, 0.25, 0.5, 0.75, 1.0];
 
         for (i, row) in fold_weights.iter().enumerate() {
-            let log_odds: Vec<f64> = row.to_vec();
-            let mut fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+            let mut fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
             fold_probs.sort_by(|a, b| a.total_cmp(b));
 
-            let fold_probs_arr: [f64; 5] = fold_probs.clone().try_into().unwrap();
-            let p_low = self.grp_interp(0.0, &fold_probs_arr, &stat_q);
-            let p_high = self.grp_interp(1.0, &fold_probs_arr, &stat_q);
+            let p_low = self.grp_interp(0.0, &fold_probs, &stat_q);
+            let p_high = self.grp_interp(1.0, &fold_probs, &stat_q);
             let spread = (p_high - p_low).max(1e-6);
 
             let y = y_cal[i];
@@ -312,14 +288,12 @@ impl PerpetualBooster {
         }
 
         for &alpha in alpha_vec {
-            let n = scores.len() as f64;
-            let q_prob = ((1.0 - alpha) * (n + 1.0) / n).min(1.0);
-            let weights = vec![1.0; scores.len()];
-            let percs = percentiles(&scores, &weights, &[q_prob]);
-            self.cal_params.insert(alpha.to_string(), percs);
+            let q = conformal_quantile(&scores, alpha);
+            self.cal_params.insert(alpha.to_string(), vec![q]);
         }
         Ok(())
     }
+
     /// Predict label sets for the given classification data using Conformal Prediction.
     ///
     /// For each sample and each significance level `alpha`, it returns a set of possible labels
@@ -331,40 +305,47 @@ impl PerpetualBooster {
     /// * `parallel` - Whether to parallelize prediction.
     pub fn predict_sets(&self, data: &Matrix<f64>, parallel: bool) -> HashMap<String, Vec<Vec<f64>>> {
         let mut results = HashMap::new();
-        let fold_weights = self.predict_fold_weights(data, parallel);
+        if matches!(self.cfg.calibration_method, CalibrationMethod::Conformal) {
+            let probs = self.predict_proba(data, parallel, false);
+            for (alpha_str, params) in &self.cal_params {
+                let q = params[0];
+                let mut sample_sets = Vec::with_capacity(data.rows);
+                for &p in &probs {
+                    let mut set = Vec::new();
+                    if 1.0 - p <= q {
+                        set.push(1.0);
+                    }
+                    if p <= q {
+                        set.push(0.0);
+                    }
+                    sample_sets.push(set);
+                }
+                results.insert(alpha_str.clone(), sample_sets);
+            }
+            return results;
+        }
 
+        let fold_weights = self.predict_fold_weights(data, parallel);
         for (alpha_str, params) in &self.cal_params {
             let q = params[0];
             let mut sample_sets = Vec::with_capacity(data.rows);
 
             for row in &fold_weights {
-                let log_odds: Vec<f64> = row.to_vec();
-                let fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+                let fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
                 let p = fold_probs.iter().sum::<f64>() / 5.0;
 
                 let mut set = Vec::new();
 
                 match self.cfg.calibration_method {
-                    CalibrationMethod::Conformal => {
-                        // score(1) = 1 - p, score(0) = p
-                        if 1.0 - p <= q {
-                            set.push(1.0);
-                        }
-                        if p <= q {
-                            set.push(0.0);
-                        }
-                    }
+                    CalibrationMethod::Conformal => unreachable!(),
                     CalibrationMethod::GRP => {
-                        // Calculate spread
-                        let mut sorted_fold_probs = fold_probs.clone();
-                        sorted_fold_probs.sort_by(|a, b| a.total_cmp(b));
+                        let mut sorted_probs_arr = fold_probs;
+                        sorted_probs_arr.sort_by(|a, b| a.total_cmp(b));
                         let stat_q = [0.0, 0.25, 0.5, 0.75, 1.0];
-                        let sorted_probs_arr: [f64; 5] = sorted_fold_probs.clone().try_into().unwrap();
                         let p_low = self.grp_interp(0.0, &sorted_probs_arr, &stat_q);
                         let p_high = self.grp_interp(1.0, &sorted_probs_arr, &stat_q);
                         let spread = (p_high - p_low).max(1e-6);
 
-                        // Score = (1 - p(y)) / spread
                         if (1.0 - p) / spread <= q {
                             set.push(1.0);
                         }
@@ -396,8 +377,6 @@ impl PerpetualBooster {
                     }
                 }
 
-                // Ensure at least one label if we want non-empty sets, or allow empty?
-                // Standard conformal allows empty sets.
                 sample_sets.push(set);
             }
             results.insert(alpha_str.clone(), sample_sets);
@@ -413,35 +392,44 @@ impl PerpetualBooster {
     /// * `parallel` - Whether to parallelize prediction.
     pub fn predict_sets_columnar(&self, data: &ColumnarMatrix<f64>, parallel: bool) -> HashMap<String, Vec<Vec<f64>>> {
         let mut results = HashMap::new();
-        let fold_weights = self.predict_fold_weights_columnar(data, parallel);
         let n_samples = data.rows;
+        if matches!(self.cfg.calibration_method, CalibrationMethod::Conformal) {
+            let probs = self.predict_proba_columnar(data, parallel, false);
+            for (alpha_str, params) in &self.cal_params {
+                let q = params[0];
+                let mut sample_sets = Vec::with_capacity(n_samples);
+                for &p in &probs {
+                    let mut set = Vec::new();
+                    if 1.0 - p <= q {
+                        set.push(1.0);
+                    }
+                    if p <= q {
+                        set.push(0.0);
+                    }
+                    sample_sets.push(set);
+                }
+                results.insert(alpha_str.clone(), sample_sets);
+            }
+            return results;
+        }
 
+        let fold_weights = self.predict_fold_weights_columnar(data, parallel);
         for (alpha_str, params) in &self.cal_params {
             let q = params[0];
             let mut sample_sets = Vec::with_capacity(n_samples);
 
             for row in &fold_weights {
-                let log_odds: Vec<f64> = row.to_vec();
-                let fold_probs: Vec<f64> = log_odds.iter().map(|&z| 1.0 / (1.0 + (-z).exp())).collect();
+                let fold_probs: [f64; 5] = row.map(|z| 1.0 / (1.0 + (-z).exp()));
                 let p = fold_probs.iter().sum::<f64>() / 5.0;
 
                 let mut set = Vec::new();
 
                 match self.cfg.calibration_method {
-                    CalibrationMethod::Conformal => {
-                        if 1.0 - p <= q {
-                            set.push(1.0);
-                        }
-                        if p <= q {
-                            set.push(0.0);
-                        }
-                    }
+                    CalibrationMethod::Conformal => unreachable!(),
                     CalibrationMethod::GRP => {
-                        // Calculate spread
-                        let mut sorted_fold_probs = fold_probs.clone();
-                        sorted_fold_probs.sort_by(|a, b| a.total_cmp(b));
+                        let mut sorted_probs_arr = fold_probs;
+                        sorted_probs_arr.sort_by(|a, b| a.total_cmp(b));
                         let stat_q = [0.0, 0.25, 0.5, 0.75, 1.0];
-                        let sorted_probs_arr: [f64; 5] = sorted_fold_probs.clone().try_into().unwrap();
                         let p_low = self.grp_interp(0.0, &sorted_probs_arr, &stat_q);
                         let p_high = self.grp_interp(1.0, &sorted_probs_arr, &stat_q);
                         let spread = (p_high - p_low).max(1e-6);

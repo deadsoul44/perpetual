@@ -134,6 +134,14 @@ impl<'a, T> Matrix<'a, T> {
     // Defaults to column major
     /// Create a new Matrix.
     pub fn new(data: &'a [T], rows: usize, cols: usize) -> Self {
+        let expected = rows.checked_mul(cols).expect("Matrix dimensions overflow usize");
+        assert!(
+            data.len() >= expected,
+            "Matrix data slice length ({}) is smaller than rows ({}) * cols ({})",
+            data.len(),
+            rows,
+            cols
+        );
         Matrix {
             data,
             index: (0..rows).collect(),
@@ -190,6 +198,15 @@ where
     pub fn get_row(&self, row: usize) -> Vec<T> {
         self.get_row_iter(row).copied().collect()
     }
+
+    /// Write a row of the data into a pre-allocated buffer without heap allocation.
+    #[inline]
+    pub fn write_row(&self, row: usize, out: &mut [T]) {
+        debug_assert!(out.len() >= self.cols);
+        for (j, slot) in out.iter_mut().take(self.cols).enumerate() {
+            *slot = *self.get(row, j);
+        }
+    }
 }
 
 /// Columnar matrix storing columns as separate slices.
@@ -226,6 +243,15 @@ impl<'a, T> ColumnarMatrix<'a, T> {
     /// * `rows` - Number of rows (must match length of each column slice).
     pub fn new(columns: Vec<&'a [T]>, masks: Option<Vec<Option<&'a [u8]>>>, rows: usize) -> Self {
         let cols = columns.len();
+        for (c, col) in columns.iter().enumerate() {
+            assert!(
+                col.len() >= rows,
+                "ColumnarMatrix column {} length ({}) is smaller than rows ({})",
+                c,
+                col.len(),
+                rows
+            );
+        }
         if let Some(ref m) = masks {
             assert_eq!(m.len(), cols, "Number of masks must match number of columns");
         }
@@ -286,6 +312,32 @@ where
     pub fn get_row(&self, row: usize) -> Vec<T> {
         self.columns.iter().map(|col| col[row]).collect()
     }
+
+    /// Get a row of the data as a vector, substituting `missing` for masked-out null slots.
+    pub fn get_row_or_missing(&self, row: usize, missing: T) -> Vec<T> {
+        (0..self.cols)
+            .map(|col| {
+                if self.is_valid(row, col) {
+                    self.columns[col][row]
+                } else {
+                    missing
+                }
+            })
+            .collect()
+    }
+
+    /// Write a row of the data into a pre-allocated buffer, substituting `missing` for masked-out null slots.
+    #[inline]
+    pub fn write_row_or_missing(&self, row: usize, missing: T, out: &mut [T]) {
+        debug_assert!(out.len() >= self.cols);
+        for (col, slot) in out.iter_mut().take(self.cols).enumerate() {
+            *slot = if self.is_valid(row, col) {
+                self.columns[col][row]
+            } else {
+                missing
+            };
+        }
+    }
 }
 
 /// A lightweight row major matrix, this is primarily
@@ -310,6 +362,16 @@ impl<T> RowMajorMatrix<T> {
     // Defaults to column major
     /// Create a new RowMajorMatrix.
     pub fn new(data: Vec<T>, rows: usize, cols: usize) -> Self {
+        let expected = rows
+            .checked_mul(cols)
+            .expect("RowMajorMatrix dimensions overflow usize");
+        assert!(
+            data.len() >= expected,
+            "RowMajorMatrix data length ({}) is smaller than rows ({}) * cols ({})",
+            data.len(),
+            rows,
+            cols
+        );
         RowMajorMatrix {
             data,
             rows,

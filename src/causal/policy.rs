@@ -85,89 +85,90 @@ impl PolicyObjective {
     /// $$\Gamma_i^{AIPW} = (\hat{\mu}_1 - \hat{\mu}_0)
     ///     + \frac{W_i (Y_i - \hat{\mu}_1)}{p_i}
     ///     - \frac{(1-W_i)(Y_i - \hat{\mu}_0)}{1-p_i}$$
-    fn pseudo_outcome(&self, y: &[f64]) -> Vec<f64> {
-        let n = y.len();
-        let mut gamma = Vec::with_capacity(n);
-
-        for i in 0..n {
-            let w = self.treatment[i] as f64;
-            let p = self.propensity[i].clamp(PROPENSITY_CLIP, 1.0 - PROPENSITY_CLIP);
-            let yi = y[i];
-
-            let g = match &self.mode {
-                PolicyMode::IPW => {
-                    // Gamma = Y*W/p - Y*(1-W)/(1-p)
-                    yi * w / p - yi * (1.0 - w) / (1.0 - p)
-                }
-                PolicyMode::AIPW { mu_hat_1, mu_hat_0 } => {
-                    let m1 = mu_hat_1[i];
-                    let m0 = mu_hat_0[i];
-
-                    // AIPW score = (m1 - m0) + W(Y-m1)/p - (1-W)(Y-m0)/(1-p)
-                    let term1 = m1 - m0;
-                    let term2 = w * (yi - m1) / p;
-                    let term3 = (1.0 - w) * (yi - m0) / (1.0 - p);
-
-                    term1 + term2 - term3
-                }
-            };
-            gamma.push(g);
+    #[inline]
+    fn pseudo_outcome_single(&self, i: usize, yi: f64) -> f64 {
+        let w = self.treatment[i] as f64;
+        let p = self.propensity[i].clamp(PROPENSITY_CLIP, 1.0 - PROPENSITY_CLIP);
+        match &self.mode {
+            PolicyMode::IPW => yi * w / p - yi * (1.0 - w) / (1.0 - p),
+            PolicyMode::AIPW { mu_hat_1, mu_hat_0 } => {
+                let m1 = mu_hat_1[i];
+                let m0 = mu_hat_0[i];
+                (m1 - m0) + w * (yi - m1) / p - (1.0 - w) * (yi - m0) / (1.0 - p)
+            }
         }
-        gamma
     }
 }
 
 impl ObjectiveFunction for PolicyObjective {
-    fn loss(&self, y: &[f64], yhat: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
-        // Weighted logistic loss: -|Gamma| * [ target * log(sigma) + (1-target) * log(1-sigma) ]
-        let gamma = self.pseudo_outcome(y);
-        gamma
-            .iter()
-            .zip(yhat.iter())
-            .map(|(g, score)| {
-                let sigma = 1.0 / (1.0 + (-score).exp());
-                let target = if *g >= 0.0 { 1.0 } else { 0.0 };
-                let w = g.abs();
-                let loss = -(target * sigma.max(1e-15).ln() + (1.0 - target) * (1.0 - sigma).max(1e-15).ln());
-                (w * loss) as f32
-            })
-            .collect()
+    fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
+        let n = y.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = self.pseudo_outcome_single(i, y[i]);
+            let score = yhat[i];
+            let target = if g >= 0.0 { 1.0 } else { 0.0 };
+            let w = g.abs() * sample_weight.map_or(1.0, |sw| sw[i]);
+            let bce = score.max(0.0) - target * score + (-score.abs()).exp().ln_1p();
+            out.push((w * bce) as f32);
+        }
+        out
     }
 
     fn gradient(
         &self,
         y: &[f64],
         yhat: &[f64],
-        _sample_weight: Option<&[f64]>,
+        sample_weight: Option<&[f64]>,
         _group: Option<&[u64]>,
     ) -> (Vec<f32>, Option<Vec<f32>>) {
-        // Transform to weighted binary classification via pseudo-outcomes.
-        //
-        // Gamma_i > 0  →  target = 1, weight = |Gamma_i|  (treat is beneficial)
-        // Gamma_i < 0  →  target = 0, weight = |Gamma_i|  (treat is harmful)
-        //
-        // Gradient:  w_i * (sigma(F) - target_i)
-        // Hessian:   w_i * sigma(F) * (1 - sigma(F))
         let n = y.len();
-        let gamma = self.pseudo_outcome(y);
         let mut grad = Vec::with_capacity(n);
         let mut hess = Vec::with_capacity(n);
 
         for i in 0..n {
+            let g_pseudo = self.pseudo_outcome_single(i, y[i]);
             let score = yhat[i];
             let sigma = 1.0 / (1.0 + (-score).exp());
 
-            let target = if gamma[i] >= 0.0 { 1.0 } else { 0.0 };
-            let weight = gamma[i].abs();
+            let target = if g_pseudo >= 0.0 { 1.0 } else { 0.0 };
+            let weight = g_pseudo.abs() * sample_weight.map_or(1.0, |sw| sw[i]);
 
-            let g = weight * (sigma - target);
-            let h = weight * sigma * (1.0 - sigma);
-
-            grad.push(g as f32);
-            hess.push(h as f32);
+            grad.push((weight * (sigma - target)) as f32);
+            hess.push((weight * sigma * (1.0 - sigma)) as f32);
         }
 
         (grad, Some(hess))
+    }
+
+    fn gradient_and_loss_into(
+        &self,
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        _group: Option<&[u64]>,
+        grad: &mut [f32],
+        hess: &mut Option<Vec<f32>>,
+        loss: &mut [f32],
+    ) {
+        let n = y.len();
+        let h_buf = hess.get_or_insert_with(|| vec![0.0; n]);
+        if h_buf.len() != n {
+            h_buf.resize(n, 0.0);
+        }
+        for i in 0..n {
+            let g_pseudo = self.pseudo_outcome_single(i, y[i]);
+            let score = yhat[i];
+            let sigma = 1.0 / (1.0 + (-score).exp());
+
+            let target = if g_pseudo >= 0.0 { 1.0 } else { 0.0 };
+            let weight = g_pseudo.abs() * sample_weight.map_or(1.0, |sw| sw[i]);
+            let bce = score.max(0.0) - target * score + (-score.abs()).exp().ln_1p();
+
+            grad[i] = (weight * (sigma - target)) as f32;
+            h_buf[i] = (weight * sigma * (1.0 - sigma)) as f32;
+            loss[i] = (weight * bce) as f32;
+        }
     }
 
     fn initial_value(&self, _y: &[f64], _sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
@@ -176,5 +177,9 @@ impl ObjectiveFunction for PolicyObjective {
 
     fn default_metric(&self) -> Metric {
         Metric::LogLoss
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }

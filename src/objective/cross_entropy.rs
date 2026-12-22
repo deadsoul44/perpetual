@@ -33,6 +33,9 @@ impl ObjectiveFunction for CrossEntropyLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
         let mean_y = match sample_weight {
             Some(w) => {
                 let mut ytot: f64 = 0.;
@@ -41,7 +44,7 @@ impl ObjectiveFunction for CrossEntropyLoss {
                     ytot += w[i] * y[i];
                     ntot += w[i];
                 }
-                ytot / ntot
+                if ntot <= 0.0 { 0.5 } else { ytot / ntot }
             }
             None => {
                 let ytot = fast_sum(y);
@@ -49,14 +52,8 @@ impl ObjectiveFunction for CrossEntropyLoss {
                 ytot / ntot
             }
         };
-        // Log-odds of the mean
-        if mean_y <= 0.0 {
-            f64::NEG_INFINITY
-        } else if mean_y >= 1.0 {
-            f64::INFINITY
-        } else {
-            (mean_y / (1.0 - mean_y)).ln()
-        }
+        let p = mean_y.clamp(1e-7, 1.0 - 1e-7);
+        (p / (1.0 - p)).ln()
     }
 
     #[inline]
@@ -212,8 +209,10 @@ mod tests {
         // Mean y = 1.0 / 3.0. Logit(1/3) = ln(1/3 / 2/3) = ln(1/2) = -ln(2)
         assert!((loss_fn.initial_value(&y, None, None) - (-2.0_f64.ln())).abs() < 1e-6);
 
-        assert_eq!(loss_fn.initial_value(&[1.0], None, None), f64::INFINITY);
-        assert_eq!(loss_fn.initial_value(&[0.0], None, None), f64::NEG_INFINITY);
+        let hi = loss_fn.initial_value(&[1.0], None, None);
+        let lo = loss_fn.initial_value(&[0.0], None, None);
+        assert!(hi.is_finite() && hi > 15.0);
+        assert!(lo.is_finite() && lo < -15.0);
     }
 
     #[test]
@@ -239,9 +238,11 @@ mod tests {
         let lw = loss_fn.loss(&y, &yhat, Some(&w), None);
         assert!((lw[0] as f64 - std::f64::consts::LN_2 * 2.0).abs() < 1e-6);
 
-        // Edge case init weighted
-        assert_eq!(loss_fn.initial_value(&[1.0], Some(&[2.0]), None), f64::INFINITY);
-        assert_eq!(loss_fn.initial_value(&[0.0], Some(&[2.0]), None), f64::NEG_INFINITY);
+        // Edge case init weighted: clamped finite log-odds
+        let hi_w = loss_fn.initial_value(&[1.0], Some(&[2.0]), None);
+        let lo_w = loss_fn.initial_value(&[0.0], Some(&[2.0]), None);
+        assert!(hi_w.is_finite() && hi_w > 15.0);
+        assert!(lo_w.is_finite() && lo_w < -15.0);
     }
 
     #[test]

@@ -333,6 +333,12 @@ def prune_vendor(vendor_dir):
                 force_remove(full_path)
                 continue
 
+            # Preserve third-party license/copyright/author notices required by
+            # open-source redistribution terms and CRAN policy.
+            upper_name = name.upper()
+            if upper_name.startswith(("LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "AUTHORS")):
+                continue
+
             # Delete documentation/text/config files to save space and reduce file count
             # Note: keep .md files because crates (e.g. rand_core) use include_str!("../README.md")
             if lower_name.endswith(
@@ -360,10 +366,7 @@ def prune_vendor(vendor_dir):
                     ".github",
                 )
             ) or name in [
-                "LICENSE",
-                "COPYING",
                 "CONTRIBUTING",
-                "AUTHORS",
                 "CHANGELOG",
                 "Cargo.toml.orig",
                 "Makefile",

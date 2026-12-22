@@ -1,9 +1,8 @@
 //! PyO3 wrapper around [`CratePerpetualBooster`].
-use crate::custom_objective::CustomObjective;
+use crate::custom_objective::{CustomObjective, clear_pending_custom_err, take_pending_custom_err};
 use crate::fairness::PyFairnessObjective;
 use crate::policy::PyPolicyObjective;
-use crate::utils::int_map_to_constraint_map;
-use crate::utils::to_value_error;
+use crate::utils::{checked_matrix, int_map_to_constraint_map, to_value_error};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
 use perpetual_rs::PerpetualBooster as CratePerpetualBooster;
 use perpetual_rs::booster::config::BoosterIO;
@@ -300,6 +299,11 @@ impl PerpetualBooster {
         self.booster.cfg.save_node_stats = value;
         Ok(())
     }
+    #[setter]
+    fn set_seed(&mut self, value: u64) -> PyResult<()> {
+        self.booster.cfg.seed = value;
+        Ok(())
+    }
 
     #[getter]
     fn base_score(&self) -> PyResult<f64> {
@@ -312,6 +316,7 @@ impl PerpetualBooster {
 
     pub fn fit(
         &mut self,
+        py: Python<'_>,
         flat_data: PyReadonlyArray1<f64>,
         rows: usize,
         cols: usize,
@@ -320,27 +325,22 @@ impl PerpetualBooster {
         group: Option<PyReadonlyArray1<u64>>,
     ) -> PyResult<()> {
         let flat_data = flat_data.as_slice()?;
-        let data = Matrix::new(flat_data, rows, cols);
+        let data = checked_matrix(flat_data, rows, cols)?;
         let y = y.as_slice()?;
         let sample_weight_ = match sample_weight.as_ref() {
-            Some(sw) => {
-                let sw_slice = sw.as_slice()?;
-                Some(sw_slice)
-            }
+            Some(sw) => Some(sw.as_slice()?),
             None => None,
         };
         let group_ = match group.as_ref() {
-            Some(gr) => {
-                let gr_slice = gr.as_slice()?;
-                Some(gr_slice)
-            }
+            Some(gr) => Some(gr.as_slice()?),
             None => None,
         };
 
-        match self.booster.fit(&data, y, sample_weight_, group_) {
-            Ok(m) => Ok(m),
-            Err(e) => Err(PyValueError::new_err(e.to_string())),
-        }?;
+        clear_pending_custom_err();
+        let booster = &mut self.booster;
+        let res = py.detach(|| booster.fit(&data, y, sample_weight_, group_));
+        take_pending_custom_err()?;
+        res.map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         Ok(())
     }
@@ -350,6 +350,7 @@ impl PerpetualBooster {
     #[allow(clippy::too_many_arguments)]
     pub fn fit_columnar(
         &mut self,
+        py: Python<'_>,
         columns: Vec<PyReadonlyArray1<f64>>,
         masks: Option<Vec<Option<PyReadonlyArray1<u8>>>>,
         rows: usize,
@@ -357,7 +358,6 @@ impl PerpetualBooster {
         sample_weight: Option<PyReadonlyArray1<f64>>,
         group: Option<PyReadonlyArray1<u64>>,
     ) -> PyResult<()> {
-        // Extract slices from each column array
         let col_slices: Vec<&[f64]> = columns
             .iter()
             .map(|col| col.as_slice())
@@ -379,30 +379,26 @@ impl PerpetualBooster {
         let data = ColumnarMatrix::new(col_slices, mask_slices, rows);
         let y = y.as_slice()?;
         let sample_weight_ = match sample_weight.as_ref() {
-            Some(sw) => {
-                let sw_slice = sw.as_slice()?;
-                Some(sw_slice)
-            }
+            Some(sw) => Some(sw.as_slice()?),
             None => None,
         };
         let group_ = match group.as_ref() {
-            Some(gr) => {
-                let gr_slice = gr.as_slice()?;
-                Some(gr_slice)
-            }
+            Some(gr) => Some(gr.as_slice()?),
             None => None,
         };
 
-        match self.booster.fit_columnar(&data, y, sample_weight_, group_) {
-            Ok(m) => Ok(m),
-            Err(e) => Err(PyValueError::new_err(e.to_string())),
-        }?;
+        clear_pending_custom_err();
+        let booster = &mut self.booster;
+        let res = py.detach(|| booster.fit_columnar(&data, y, sample_weight_, group_));
+        take_pending_custom_err()?;
+        res.map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         Ok(())
     }
 
     pub fn prune(
         &mut self,
+        py: Python<'_>,
         flat_data: PyReadonlyArray1<f64>,
         rows: usize,
         cols: usize,
@@ -411,27 +407,22 @@ impl PerpetualBooster {
         group: Option<PyReadonlyArray1<u64>>,
     ) -> PyResult<()> {
         let flat_data = flat_data.as_slice()?;
-        let data = Matrix::new(flat_data, rows, cols);
+        let data = checked_matrix(flat_data, rows, cols)?;
         let y = y.as_slice()?;
         let sample_weight_ = match sample_weight.as_ref() {
-            Some(sw) => {
-                let sw_slice = sw.as_slice()?;
-                Some(sw_slice)
-            }
+            Some(sw) => Some(sw.as_slice()?),
             None => None,
         };
         let group_ = match group.as_ref() {
-            Some(gr) => {
-                let gr_slice = gr.as_slice()?;
-                Some(gr_slice)
-            }
+            Some(gr) => Some(gr.as_slice()?),
             None => None,
         };
 
-        match self.booster.prune(&data, y, sample_weight_, group_) {
-            Ok(m) => Ok(m),
-            Err(e) => Err(PyValueError::new_err(e.to_string())),
-        }?;
+        clear_pending_custom_err();
+        let booster = &mut self.booster;
+        let res = py.detach(|| booster.prune(&data, y, sample_weight_, group_));
+        take_pending_custom_err()?;
+        res.map_err(|e| PyValueError::new_err(e.to_string()))?;
 
         Ok(())
     }
@@ -860,9 +851,10 @@ impl PerpetualBooster {
         parallel: Option<bool>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_data = flat_data.as_slice()?;
-        let data = Matrix::new(flat_data, rows, cols);
+        let data = checked_matrix(flat_data, rows, cols)?;
         let parallel = parallel.unwrap_or(true);
-        Ok(self.booster.predict(&data, parallel).into_pyarray(py))
+        let booster = &self.booster;
+        Ok(py.detach(|| booster.predict(&data, parallel)).into_pyarray(py))
     }
 
     /// Predict using columnar data (zero-copy from Polars).
@@ -893,7 +885,8 @@ impl PerpetualBooster {
         }
         let data = ColumnarMatrix::new(col_slices, mask_slices, rows);
         let parallel = parallel.unwrap_or(true);
-        Ok(self.booster.predict_columnar(&data, parallel).into_pyarray(py))
+        let booster = &self.booster;
+        Ok(py.detach(|| booster.predict_columnar(&data, parallel)).into_pyarray(py))
     }
 
     pub fn predict_proba<'py>(
@@ -906,10 +899,13 @@ impl PerpetualBooster {
         calibrated: Option<bool>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_data = flat_data.as_slice()?;
-        let data = Matrix::new(flat_data, rows, cols);
+        let data = checked_matrix(flat_data, rows, cols)?;
         let parallel = parallel.unwrap_or(true);
         let calibrated = calibrated.unwrap_or(false);
-        Ok(self.booster.predict_proba(&data, parallel, calibrated).into_pyarray(py))
+        let booster = &self.booster;
+        Ok(py
+            .detach(|| booster.predict_proba(&data, parallel, calibrated))
+            .into_pyarray(py))
     }
 
     /// Predict probabilities using columnar data (zero-copy from Polars).
@@ -942,9 +938,9 @@ impl PerpetualBooster {
         let data = ColumnarMatrix::new(col_slices, mask_slices, rows);
         let parallel = parallel.unwrap_or(true);
         let calibrated = calibrated.unwrap_or(false);
-        Ok(self
-            .booster
-            .predict_proba_columnar(&data, parallel, calibrated)
+        let booster = &self.booster;
+        Ok(py
+            .detach(|| booster.predict_proba_columnar(&data, parallel, calibrated))
             .into_pyarray(py))
     }
 
@@ -1009,12 +1005,12 @@ impl PerpetualBooster {
         parallel: Option<bool>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let flat_data = flat_data.as_slice()?;
-        let data = Matrix::new(flat_data, rows, cols);
+        let data = checked_matrix(flat_data, rows, cols)?;
         let parallel = parallel.unwrap_or(true);
         let method_ = to_value_error(serde_plain::from_str(method))?;
-        Ok(self
-            .booster
-            .predict_contributions(&data, method_, parallel)
+        let booster = &self.booster;
+        Ok(py
+            .detach(|| booster.predict_contributions(&data, method_, parallel))
             .into_pyarray(py))
     }
 
@@ -1048,9 +1044,9 @@ impl PerpetualBooster {
         let data = ColumnarMatrix::new(col_slices, mask_slices, rows);
         let parallel = parallel.unwrap_or(true);
         let method_ = to_value_error(serde_plain::from_str(method))?;
-        Ok(self
-            .booster
-            .predict_contributions_columnar(&data, method_, parallel)
+        let booster = &self.booster;
+        Ok(py
+            .detach(|| booster.predict_contributions_columnar(&data, method_, parallel))
             .into_pyarray(py))
     }
 
@@ -1207,6 +1203,7 @@ impl PerpetualBooster {
         let key_vals: Vec<(&str, Py<PyAny>)> = vec![
             ("objective", objective_.into_py_any(py).unwrap()),
             ("budget", self.booster.cfg.budget.into_py_any(py).unwrap()),
+            ("max_bin", self.booster.cfg.max_bin.into_py_any(py).unwrap()),
             ("num_threads", self.booster.cfg.num_threads.into_py_any(py).unwrap()),
             (
                 "allow_missing_splits",
@@ -1243,6 +1240,11 @@ impl PerpetualBooster {
             (
                 "log_iterations",
                 self.booster.cfg.log_iterations.into_py_any(py).unwrap(),
+            ),
+            ("seed", self.booster.cfg.seed.into_py_any(py).unwrap()),
+            (
+                "save_node_stats",
+                self.booster.cfg.save_node_stats.into_py_any(py).unwrap(),
             ),
             (
                 "force_children_to_bound_parent",

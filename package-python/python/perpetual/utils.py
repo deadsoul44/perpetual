@@ -48,20 +48,68 @@ def type_series(y):
         return ""
 
 
+def _detect_missing_mask(arr: np.ndarray) -> np.ndarray:
+    """Return a boolean mask of missing entries (``None``, ``np.nan``, ``pd.NA``) before string conversion."""
+    if arr.dtype.kind in ("f", "c"):
+        return np.isnan(arr)
+    if arr.dtype.kind in ("i", "u", "b"):
+        return np.zeros(arr.shape, dtype=bool)
+    try:
+        import pandas as pd
+
+        return np.asarray(pd.isna(arr), dtype=bool)
+    except ImportError:
+        return np.array(
+            [v is None or (isinstance(v, float) and np.isnan(v)) for v in arr.flat],
+            dtype=bool,
+        ).reshape(arr.shape)
+
+
+def _normalize_categorical_features(
+    categorical_features, features_: List[str]
+) -> Optional[List[int]]:
+    """Resolve an arbitrary non-string iterable of int indices or str names to column indices."""
+    if (
+        categorical_features is None
+        or categorical_features == "auto"
+        or isinstance(categorical_features, (str, bytes))
+        or not isinstance(categorical_features, Iterable)
+    ):
+        return None
+    items = list(categorical_features)
+    if not items:
+        return None
+    if all(isinstance(s, (int, np.integer)) and not isinstance(s, bool) for s in items):
+        return [int(s) for s in items]
+    if all(isinstance(s, str) for s in items):
+        return [features_.index(c) for c in items]
+    return None
+
+
 def _encode_categories(values, categories) -> np.ndarray:
     """Encode ``values`` as 1-based positions in the sorted ``categories``.
 
-    Missing values (``"nan"``) and values that are not in ``categories`` are encoded as NaN.
+    Missing values (``None``, ``pd.NA``, ``np.nan``, ``"nan"``) and values that are not in
+    ``categories`` are encoded as NaN.
     """
-    values = np.asarray(values).astype(str)
+    raw = np.asarray(values)
+    encoded = np.full(raw.shape, np.nan, dtype=np.float64)
     categories = np.asarray(categories, dtype=str)
-    encoded = np.full(values.shape, np.nan)
-    if len(categories) == 0:
+    if len(categories) == 0 or raw.size == 0:
         return encoded
-    position = np.searchsorted(categories, values)
-    known = position < len(categories)
-    known[known] = categories[position[known]] == values[known]
-    encoded[known] = position[known] + 1.0
+    missing_mask = _detect_missing_mask(raw)
+    if np.all(missing_mask):
+        return encoded
+    valid_vals = raw[~missing_mask].astype(str)
+    not_str_nan = valid_vals != "nan"
+    if not np.any(not_str_nan):
+        return encoded
+    position = np.searchsorted(categories, valid_vals)
+    known = not_str_nan & (position < len(categories))
+    known[known] = categories[position[known]] == valid_vals[known]
+    valid_encoded = np.full(valid_vals.shape, np.nan, dtype=np.float64)
+    valid_encoded[known] = position[known] + 1.0
+    encoded[~missing_mask] = valid_encoded
     return encoded
 
 
@@ -219,18 +267,9 @@ def convert_input_frame(
     else:
         raise ValueError(f"Object type {type(X)} is not supported.")
 
-    if (
-        categorical_features
-        and all(isinstance(s, int) for s in categorical_features)
-        and isinstance(categorical_features, list)
-    ):
-        categorical_features_ = categorical_features
-    elif (
-        categorical_features
-        and all(isinstance(s, str) for s in categorical_features)
-        and isinstance(categorical_features, list)
-    ):
-        categorical_features_ = [features_.index(c) for c in categorical_features]
+    resolved_cats = _normalize_categorical_features(categorical_features, features_)
+    if resolved_cats is not None:
+        categorical_features_ = resolved_cats
 
     cat_mapping = {}  # key: feature_name, value: ordered category names
     cat_to_num = []
@@ -238,8 +277,10 @@ def convert_input_frame(
         # The encoding below replaces the columns in place, never modify the caller's data.
         X_ = X_.copy()
         for i in categorical_features_:
-            values = X_[:, i].astype(str)
-            categories = np.unique(values[values != "nan"])
+            raw_col = np.asarray(X_[:, i])
+            missing_mask = _detect_missing_mask(raw_col)
+            valid_strs = raw_col[~missing_mask].astype(str)
+            categories = np.unique(valid_strs[valid_strs != "nan"])
 
             feature_name = features_[i]
             # Missing values come first in the mapping, the encoded categories start at 1.
@@ -251,7 +292,7 @@ def convert_input_frame(
                     f"Feature {features_[i]} will be treated as numerical since the number of categories ({len(cat_mapping[feature_name])}) exceeds max_cat ({max_cat}) threshold."
                 )
 
-            X_[:, i] = _encode_categories(values, categories)
+            X_[:, i] = _encode_categories(raw_col, categories)
 
         categorical_features_ = [
             x for x in categorical_features_ if x not in cat_to_num
@@ -298,18 +339,10 @@ def convert_input_frame_columnar(
         categorical_features_ = [
             features_.index(c) for c in categorical_columns
         ] or None
-    elif (
-        categorical_features
-        and all(isinstance(s, int) for s in categorical_features)
-        and isinstance(categorical_features, list)
-    ):
-        categorical_features_ = categorical_features
-    elif (
-        categorical_features
-        and all(isinstance(s, str) for s in categorical_features)
-        and isinstance(categorical_features, list)
-    ):
-        categorical_features_ = [features_.index(c) for c in categorical_features]
+    else:
+        categorical_features_ = _normalize_categorical_features(
+            categorical_features, features_
+        )
 
     cat_mapping = {}
     cat_to_num = []

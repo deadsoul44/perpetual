@@ -5,7 +5,7 @@ use crate::data::ColumnarMatrix;
 use crate::tree::Tree;
 use crate::{Matrix, utils::odds};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 impl Tree {
     /// Compute probability-change contributions for a single row.
@@ -19,12 +19,12 @@ impl Tree {
         missing: &f64,
         current_logodds: f64,
     ) -> f64 {
-        contribs[contribs.len() - 1] +=
-            odds(current_logodds + self.nodes.get(&0).unwrap().weight_value as f64) - odds(current_logodds);
+        let nodes = self.nodes.as_slice();
+        contribs[contribs.len() - 1] += odds(current_logodds + nodes[0].weight_value as f64) - odds(current_logodds);
         let mut node_idx = 0;
         let mut lo = current_logodds;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             let node_odds = odds(node.weight_value as f64 + current_logodds);
             if node.is_leaf {
                 lo += node.weight_value as f64;
@@ -32,7 +32,7 @@ impl Tree {
             }
             // Get change of weight given child's weight.
             let child_idx = node.get_child_idx(&row[node.split_feature], missing);
-            let child_odds = odds(self.nodes.get(&child_idx).unwrap().weight_value as f64 + current_logodds);
+            let child_odds = odds(nodes[child_idx].weight_value as f64 + current_logodds);
             let delta = child_odds - node_odds;
             contribs[node.split_feature] += delta;
             node_idx = child_idx;
@@ -45,34 +45,23 @@ impl Tree {
     /// At each internal node the contribution is the difference between
     /// the child's weight and the midpoint of the sibling weights.
     pub fn predict_contributions_row_midpoint_difference(&self, row: &[f64], contribs: &mut [f64], missing: &f64) {
-        // Bias term is left as 0.
-
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 break;
             }
-            // Get change of weight given child's weight.
-            //       p
-            //    / | \
-            //   l  m  r
-            //
-            // where l < r and we are going down r
-            // The contribution for a would be r - l.
-
             let child_idx = node.get_child_idx(&row[node.split_feature], missing);
-            let child = &self.nodes.get(&child_idx).unwrap();
-            // If we are going down the missing branch, do nothing and leave
-            // it at zero.
+            let child = &nodes[child_idx];
             if node.has_missing_branch() && child_idx == node.missing_node {
                 node_idx = child_idx;
                 continue;
             }
             let other_child = if child_idx == node.left_child {
-                &self.nodes[&node.right_child]
+                &nodes[node.right_child]
             } else {
-                &self.nodes[&node.left_child]
+                &nodes[node.left_child]
             };
             let mid = (child.weight_value * child.hessian_sum + other_child.weight_value * other_child.hessian_sum)
                 / (child.hessian_sum + other_child.hessian_sum);
@@ -87,35 +76,24 @@ impl Tree {
     /// The contribution is the weight of the traversed child minus the
     /// weight of the sibling child.
     pub fn predict_contributions_row_branch_difference(&self, row: &[f64], contribs: &mut [f64], missing: &f64) {
-        // Bias term is left as 0.
-
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 break;
             }
-            // Get change of weight given child's weight.
-            //       p
-            //    / | \
-            //   l  m  r
-            //
-            // where l < r and we are going down r
-            // The contribution for a would be r - l.
-
             let child_idx = node.get_child_idx(&row[node.split_feature], missing);
-            // If we are going down the missing branch, do nothing and leave
-            // it at zero.
             if node.has_missing_branch() && child_idx == node.missing_node {
                 node_idx = child_idx;
                 continue;
             }
             let other_child = if child_idx == node.left_child {
-                &self.nodes[&node.right_child]
+                &nodes[node.right_child]
             } else {
-                &self.nodes[&node.left_child]
+                &nodes[node.left_child]
             };
-            let delta = self.nodes.get(&child_idx).unwrap().weight_value - other_child.weight_value;
+            let delta = nodes[child_idx].weight_value - other_child.weight_value;
             contribs[node.split_feature] += delta as f64;
             node_idx = child_idx;
         }
@@ -126,24 +104,22 @@ impl Tree {
     /// The contribution is the weight of the traversed child minus the
     /// weight of whichever sibling has the greater coverage (the "mode").
     pub fn predict_contributions_row_mode_difference(&self, row: &[f64], contribs: &mut [f64], missing: &f64) {
-        // Bias term is left as 0.
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 break;
             }
 
             let child_idx = node.get_child_idx(&row[node.split_feature], missing);
-            // If we are going down the missing branch, do nothing and leave
-            // it at zero.
             if node.has_missing_branch() && child_idx == node.missing_node {
                 node_idx = child_idx;
                 continue;
             }
-            let left_node = &self.nodes.get(&node.left_child).unwrap();
-            let right_node = &self.nodes.get(&node.right_child).unwrap();
-            let child_weight = self.nodes.get(&child_idx).unwrap().weight_value;
+            let left_node = &nodes[node.left_child];
+            let right_node = &nodes[node.right_child];
+            let child_weight = nodes[child_idx].weight_value;
 
             let delta = if left_node.hessian_sum == right_node.hessian_sum {
                 0.
@@ -159,18 +135,17 @@ impl Tree {
 
     /// Compute Saabas-style weight contributions for a single row.
     pub fn predict_contributions_row_weight(&self, row: &[f64], contribs: &mut [f64], missing: &f64) {
-        // Add the bias term first...
-        contribs[contribs.len() - 1] += self.nodes.get(&0).unwrap().weight_value as f64;
+        let nodes = self.nodes.as_slice();
+        contribs[contribs.len() - 1] += nodes[0].weight_value as f64;
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 break;
             }
-            // Get change of weight given child's weight.
             let child_idx = node.get_child_idx(&row[node.split_feature], missing);
-            let node_weight = self.nodes.get(&node_idx).unwrap().weight_value as f64;
-            let child_weight = self.nodes.get(&child_idx).unwrap().weight_value as f64;
+            let node_weight = node.weight_value as f64;
+            let child_weight = nodes[child_idx].weight_value as f64;
             let delta = child_weight - node_weight;
             contribs[node.split_feature] += delta;
             node_idx = child_idx
@@ -179,34 +154,31 @@ impl Tree {
 
     /// Compute Saabas-style weight contributions for the entire dataset.
     pub fn predict_contributions_weight(&self, data: &Matrix<f64>, contribs: &mut [f64], missing: &f64) {
-        // There needs to always be at least 2 trees
+        let stride = data.cols + 1;
         data.index
             .par_iter()
-            .zip(contribs.par_chunks_mut(data.cols + 1))
-            .for_each(|(row, contribs)| self.predict_contributions_row_weight(&data.get_row(*row), contribs, missing))
+            .zip(contribs.par_chunks_mut(stride))
+            .for_each_init(
+                || vec![0.0_f64; data.cols],
+                |row_buf, (row, contribs)| {
+                    data.write_row(*row, row_buf);
+                    self.predict_contributions_row_weight(row_buf, contribs, missing);
+                },
+            );
     }
 
     /// Compute average (internal-node) contributions for a single row.
-    pub fn predict_contributions_row_average(
-        &self,
-        row: &[f64],
-        contribs: &mut [f64],
-        weights: &HashMap<usize, f64>,
-        missing: &f64,
-    ) {
-        // Add the bias term first...
-        contribs[contribs.len() - 1] += weights[&0];
+    pub fn predict_contributions_row_average(&self, row: &[f64], contribs: &mut [f64], weights: &[f64], missing: &f64) {
+        let nodes = self.nodes.as_slice();
+        contribs[contribs.len() - 1] += weights[0];
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 break;
             }
-            // Get change of weight given child's weight.
             let child_idx = node.get_child_idx(&row[node.split_feature], missing);
-            let node_weight = weights[&node_idx];
-            let child_weight = weights[&child_idx];
-            let delta = child_weight - node_weight;
+            let delta = weights[child_idx] - weights[node_idx];
             contribs[node.split_feature] += delta;
             node_idx = child_idx
         }
@@ -217,22 +189,28 @@ impl Tree {
         &self,
         data: &Matrix<f64>,
         contribs: &mut [f64],
-        weights: &HashMap<usize, f64>,
+        weights: &[f64],
         missing: &f64,
     ) {
-        // There needs to always be at least 2 trees
+        let stride = data.cols + 1;
         data.index
             .par_iter()
-            .zip(contribs.par_chunks_mut(data.cols + 1))
-            .for_each(|(row, contribs)| {
-                self.predict_contributions_row_average(&data.get_row(*row), contribs, weights, missing)
-            })
+            .zip(contribs.par_chunks_mut(stride))
+            .for_each_init(
+                || vec![0.0_f64; data.cols],
+                |row_buf, (row, contribs)| {
+                    data.write_row(*row, row_buf);
+                    self.predict_contributions_row_average(row_buf, contribs, weights, missing);
+                },
+            );
     }
 
-    fn predict_row(&self, data: &Matrix<f64>, row: usize, missing: &f64) -> f64 {
+    #[inline(always)]
+    pub(crate) fn predict_row(&self, data: &Matrix<f64>, row: usize, missing: &f64) -> f64 {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = self.nodes.get(&node_idx).unwrap();
+            let node = unsafe { nodes.get_unchecked(node_idx) };
             if node.is_leaf {
                 return node.weight_value as f64;
             } else {
@@ -241,11 +219,26 @@ impl Tree {
         }
     }
 
+    /// Add this tree's predictions for `data.index[row_start .. row_start + tile_preds.len()]`
+    /// into `tile_preds` while keeping the tree's `Vec<Node>` and the tile's feature slices L1-resident.
+    #[inline]
+    pub(crate) fn predict_tile_add(&self, data: &Matrix<f64>, row_start: usize, tile_preds: &mut [f64], missing: &f64) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let idx_slice = &data.index[row_start..row_start + tile_preds.len()];
+        for (p, &row) in tile_preds.iter_mut().zip(idx_slice.iter()) {
+            *p += self.predict_row(data, row, missing);
+        }
+    }
+
     /// Predict from a pre-sliced row (no matrix lookup).
+    #[inline]
     pub fn predict_row_from_row_slice(&self, row: &[f64], missing: &f64) -> f64 {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 return node.weight_value as f64;
             } else {
@@ -275,9 +268,10 @@ impl Tree {
     }
 
     fn predict_weights_row(&self, data: &Matrix<f64>, row: usize, missing: &f64) -> [f32; 5] {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 return node.stats.as_ref().map_or([node.weight_value; 5], |s| s.weights);
             } else {
@@ -301,11 +295,12 @@ impl Tree {
     }
 
     fn predict_nodes_row(&self, data: &Matrix<f64>, row: usize, missing: &f64) -> HashSet<usize> {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         let mut v = HashSet::new();
         v.insert(node_idx);
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 break;
             } else {
@@ -341,10 +336,12 @@ impl Tree {
 
     // Columnar matrix methods for zero-copy Polars support
 
-    fn predict_row_columnar(&self, data: &ColumnarMatrix<f64>, row: usize, missing: &f64) -> f64 {
+    #[inline(always)]
+    pub(crate) fn predict_row_columnar(&self, data: &ColumnarMatrix<f64>, row: usize, missing: &f64) -> f64 {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = unsafe { nodes.get_unchecked(node_idx) };
             if node.is_leaf {
                 return node.weight_value as f64;
             } else {
@@ -355,6 +352,24 @@ impl Tree {
                 };
                 node_idx = node.get_child_idx(val, missing);
             }
+        }
+    }
+
+    /// Columnar counterpart of [`Self::predict_tile_add`].
+    #[inline]
+    pub(crate) fn predict_tile_add_columnar(
+        &self,
+        data: &ColumnarMatrix<f64>,
+        row_start: usize,
+        tile_preds: &mut [f64],
+        missing: &f64,
+    ) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let idx_slice = &data.index[row_start..row_start + tile_preds.len()];
+        for (p, &row) in tile_preds.iter_mut().zip(idx_slice.iter()) {
+            *p += self.predict_row_columnar(data, row, missing);
         }
     }
 
@@ -382,9 +397,10 @@ impl Tree {
     }
 
     fn predict_weights_row_columnar(&self, data: &ColumnarMatrix<f64>, row: usize, missing: &f64) -> [f32; 5] {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 return node.stats.as_ref().map_or([node.weight_value; 5], |s| s.weights);
             } else {
@@ -413,11 +429,12 @@ impl Tree {
     }
 
     fn predict_nodes_row_columnar(&self, data: &ColumnarMatrix<f64>, row: usize, missing: &f64) -> HashSet<usize> {
+        let nodes = self.nodes.as_slice();
         let mut node_idx = 0;
         let mut set = HashSet::new();
         set.insert(0);
         loop {
-            let node = &self.nodes.get(&node_idx).unwrap();
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 return set;
             } else {
@@ -466,7 +483,6 @@ mod tests {
     use super::*;
     use crate::Matrix;
     use crate::node::Node;
-    use std::collections::HashMap;
 
     fn create_mock_tree() -> Tree {
         let mut tree = Tree::new();
@@ -516,9 +532,7 @@ mod tests {
             left_cats: None,
             stats: None,
         };
-        tree.nodes.insert(0, root);
-        tree.nodes.insert(1, left);
-        tree.nodes.insert(2, right);
+        tree.nodes = vec![root, left, right];
         tree.n_leaves = 2;
         tree
     }
@@ -569,10 +583,7 @@ mod tests {
         let mut contribs = vec![0.0; 3];
         let missing = f64::NAN;
 
-        let mut weights = HashMap::new();
-        weights.insert(0, 0.15);
-        weights.insert(1, 0.1);
-        weights.insert(2, 0.2);
+        let weights = vec![0.15, 0.1, 0.2];
 
         tree.predict_contributions_row_average(&row, &mut contribs, &weights, &missing);
         assert_eq!(contribs[2], 0.15);

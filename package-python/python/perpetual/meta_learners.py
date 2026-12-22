@@ -11,7 +11,7 @@ All learners follow a consistent API:
       model (available after ``fit``).
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from typing_extensions import Self
@@ -28,6 +28,7 @@ from perpetual.perpetual import (
 from perpetual.perpetual import (
     XLearner as RustXLearner,
 )
+from perpetual.utils import convert_input_frame, transform_input_frame, type_df
 
 
 def _validate_binary_treatment(w):
@@ -35,14 +36,14 @@ def _validate_binary_treatment(w):
     w_arr = np.asarray(w)
     if not np.all(np.isin(w_arr, [0, 1])):
         raise ValueError("Treatment 'w' must be binary (0 or 1).")
-    return w_arr.astype(np.float64)
+    return np.ascontiguousarray(w_arr, dtype=np.float64)
 
 
 def _prepare_params(budget: float, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """Prepare parameters for the Rust backend with defaults matching PerpetualBooster."""
     params = {
         "budget": budget,
-        "max_bin": 255,
+        "max_bin": 256,
         "num_threads": None,
         "monotone_constraints": {},
         "interaction_constraints": None,
@@ -51,11 +52,12 @@ def _prepare_params(budget: float, kwargs: Dict[str, Any]) -> Dict[str, Any]:
         "allow_missing_splits": True,
         "create_missing_branch": False,
         "terminate_missing_features": set(),
-        "missing_node_treatment": "AssignToParent",
+        "missing_node_treatment": "None",
         "log_iterations": 0,
-        "seed": 42,
+        "seed": 0,
         "reset": None,
-        "categorical_features": None,
+        "categorical_features": "auto",
+        "max_cat": 1000,
         "timeout": None,
         "iteration_limit": None,
         "memory_limit": None,
@@ -63,6 +65,61 @@ def _prepare_params(budget: float, kwargs: Dict[str, Any]) -> Dict[str, Any]:
     }
     params.update(kwargs)
     return params
+
+
+def _rust_init_params(
+    params: Dict[str, Any],
+    features: Optional[List[str]] = None,
+    resolved_cats: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build a Rust-compatible kwargs dict resolving feature names when ``features`` is given."""
+    rust_p = {
+        k: v for k, v in params.items() if k not in ("categorical_features", "max_cat")
+    }
+    mc_raw = rust_p.get("monotone_constraints") or {}
+    tmf_raw = rust_p.get("terminate_missing_features") or set()
+    if features is not None:
+        mc_resolved: Dict[int, int] = {}
+        for k, v in mc_raw.items():
+            idx = k if isinstance(k, int) else features.index(k)
+            mc_resolved[idx] = v
+        tmf_resolved = {
+            (k if isinstance(k, int) else features.index(k)) for k in tmf_raw
+        }
+        rust_p["monotone_constraints"] = mc_resolved
+        rust_p["terminate_missing_features"] = tmf_resolved
+        rust_p["categorical_features"] = set(resolved_cats) if resolved_cats else None
+    else:
+        rust_p["monotone_constraints"] = {
+            k: v for k, v in mc_raw.items() if isinstance(k, int)
+        }
+        rust_p["terminate_missing_features"] = {
+            k for k in tmf_raw if isinstance(k, int)
+        }
+        rust_p["categorical_features"] = None
+    return rust_p
+
+
+def _convert_fit_covariates(
+    X, categorical_features, max_cat: int
+) -> Tuple[List[str], np.ndarray, int, int, Optional[Any], Dict[str, Any]]:
+    """Convert DataFrame, sparse matrix, NumPy array, or array-like ``X`` for fitting."""
+    if type_df(X) in ("pandas_df", "polars_df", "numpy", "scipy_sparse"):
+        return convert_input_frame(X, categorical_features, max_cat)
+    x_arr = np.asarray(X)
+    return convert_input_frame(x_arr, categorical_features, max_cat)
+
+
+def _convert_predict_covariates(
+    X, cat_mapping: Optional[Dict[str, Any]]
+) -> Tuple[np.ndarray, int, int]:
+    """Convert DataFrame, sparse matrix, NumPy array, or array-like ``X`` for prediction."""
+    if type_df(X) in ("pandas_df", "polars_df", "numpy", "scipy_sparse"):
+        _, flat_x, rows, cols = transform_input_frame(X, cat_mapping or {})
+        return flat_x, rows, cols
+    x_arr = np.asarray(X)
+    _, flat_x, rows, cols = transform_input_frame(x_arr, cat_mapping or {})
+    return flat_x, rows, cols
 
 
 # ---------------------------------------------------------------------------
@@ -81,45 +138,26 @@ class SLearner:
     """
 
     def __init__(self, budget: float = 0.5, **kwargs):
-        """Create an S-Learner.
-
-        Parameters
-        ----------
-        budget : float, default=0.5
-            Fitting budget forwarded to the Rust backend.
-        **kwargs
-            Additional keyword arguments forwarded to `PerpetualBooster`.
-        """
         self.budget = budget
         self._params = _prepare_params(budget, kwargs)
-        self.learner = RustSLearner(**self._params)
+        self.learner = RustSLearner(**_rust_init_params(self._params))
         self._n_features: Optional[int] = None
+        self.feature_names_in_: Optional[List[str]] = None
+        self.cat_mapping: Dict[str, Any] = {}
 
     def fit(self, X, w, y) -> Self:
-        """Fit the single model on covariates augmented with treatment.
-
-        Parameters
-        ----------
-        X : array-like of shape (n_samples, n_features)
-            Covariate matrix.
-        w : array-like of shape (n_samples,)
-            Binary treatment indicator (0 or 1).
-        y : array-like of shape (n_samples,)
-            Observed outcome.
-
-        Returns
-        -------
-        self
-            Fitted estimator.
-        """
         w_arr = _validate_binary_treatment(w)
-        x_arr = np.asarray(X, dtype=float, order="F")
-        y_arr = np.asarray(y, dtype=float)
-
-        self._n_features = x_arr.shape[1]
-        self.learner.fit(
-            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1], w_arr, y_arr
+        y_arr = np.ascontiguousarray(y, dtype=np.float64)
+        features, flat_x, rows, cols, cat_idx, cat_map = _convert_fit_covariates(
+            X, self._params["categorical_features"], self._params["max_cat"]
         )
+        self.feature_names_in_ = features
+        self.cat_mapping = cat_map or {}
+        self._n_features = cols
+        self.learner = RustSLearner(
+            **_rust_init_params(self._params, features, cat_idx)
+        )
+        self.learner.fit(flat_x, rows, cols, w_arr, y_arr)
         return self
 
     @property
@@ -128,27 +166,11 @@ class SLearner:
         importances_map = self.learner.calculate_feature_importance("Gain", True)
         if self._n_features is None:
             return np.zeros(0)
-        # Return only the FIRST n_features (the covariates).
-        # We assume treatment was appended at index n_features.
         return np.array([importances_map.get(i, 0.0) for i in range(self._n_features)])
 
     def predict(self, X) -> np.ndarray:
-        """Estimate the CATE as ``M(X, 1) - M(X, 0)``.
-
-        Parameters
-        ----------
-        X : array-like of shape (n_samples, n_features)
-            Covariate matrix.
-
-        Returns
-        -------
-        ndarray of shape (n_samples,)
-            Estimated treatment effect for each sample.
-        """
-        x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(
-            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
-        )
+        flat_x, rows, cols = _convert_predict_covariates(X, self.cat_mapping)
+        return self.learner.predict(flat_x, rows, cols)
 
 
 # ---------------------------------------------------------------------------
@@ -157,41 +179,29 @@ class SLearner:
 
 
 class TLearner:
-    """T-Learner (Two Learners) for Heterogeneous Treatment Effect (HTE) estimation.
-
-    Uses two separate models::
-
-        M0(X) ~ Y[W=0]
-        M1(X) ~ Y[W=1]
-
-    The CATE is ``M1(X) - M0(X)``.
-    """
+    """T-Learner (Two Learners) for Heterogeneous Treatment Effect (HTE) estimation."""
 
     def __init__(self, budget: float = 0.5, **kwargs):
-        """Create a T-Learner.
-
-        Parameters
-        ----------
-        budget : float, default=0.5
-            Fitting budget forwarded to the Rust backend.
-        **kwargs
-            Additional keyword arguments forwarded to `PerpetualBooster`.
-        """
         self.budget = budget
         self._params = _prepare_params(budget, kwargs)
-        self.learner = RustTLearner(**self._params)
+        self.learner = RustTLearner(**_rust_init_params(self._params))
         self._n_features: Optional[int] = None
+        self.feature_names_in_: Optional[List[str]] = None
+        self.cat_mapping: Dict[str, Any] = {}
 
     def fit(self, X, w, y) -> Self:
-        x_arr = np.asarray(X, dtype=float, order="F")
-        self._n_features = x_arr.shape[1]
-        self.learner.fit(
-            x_arr.ravel(order="F"),
-            x_arr.shape[0],
-            x_arr.shape[1],
-            _validate_binary_treatment(w),
-            np.asarray(y, dtype=float),
+        w_arr = _validate_binary_treatment(w)
+        y_arr = np.ascontiguousarray(y, dtype=np.float64)
+        features, flat_x, rows, cols, cat_idx, cat_map = _convert_fit_covariates(
+            X, self._params["categorical_features"], self._params["max_cat"]
         )
+        self.feature_names_in_ = features
+        self.cat_mapping = cat_map or {}
+        self._n_features = cols
+        self.learner = RustTLearner(
+            **_rust_init_params(self._params, features, cat_idx)
+        )
+        self.learner.fit(flat_x, rows, cols, w_arr, y_arr)
         return self
 
     @property
@@ -202,10 +212,8 @@ class TLearner:
         return np.array([importances_map.get(i, 0.0) for i in range(n)])
 
     def predict(self, X) -> np.ndarray:
-        x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(
-            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
-        )
+        flat_x, rows, cols = _convert_predict_covariates(X, self.cat_mapping)
+        return self.learner.predict(flat_x, rows, cols)
 
 
 # ---------------------------------------------------------------------------
@@ -225,19 +233,24 @@ class XLearner:
         self.budget = budget
         self._params = _prepare_params(budget, kwargs)
         self._params["propensity_budget"] = propensity_budget
-        self.learner = RustXLearner(**self._params)
+        self.learner = RustXLearner(**_rust_init_params(self._params))
         self._n_features: Optional[int] = None
+        self.feature_names_in_: Optional[List[str]] = None
+        self.cat_mapping: Dict[str, Any] = {}
 
     def fit(self, X, w, y) -> Self:
-        x_arr = np.asarray(X, dtype=float, order="F")
-        self._n_features = x_arr.shape[1]
-        self.learner.fit(
-            x_arr.ravel(order="F"),
-            x_arr.shape[0],
-            x_arr.shape[1],
-            _validate_binary_treatment(w),
-            np.asarray(y, dtype=float),
+        w_arr = _validate_binary_treatment(w)
+        y_arr = np.ascontiguousarray(y, dtype=np.float64)
+        features, flat_x, rows, cols, cat_idx, cat_map = _convert_fit_covariates(
+            X, self._params["categorical_features"], self._params["max_cat"]
         )
+        self.feature_names_in_ = features
+        self.cat_mapping = cat_map or {}
+        self._n_features = cols
+        self.learner = RustXLearner(
+            **_rust_init_params(self._params, features, cat_idx)
+        )
+        self.learner.fit(flat_x, rows, cols, w_arr, y_arr)
         return self
 
     @property
@@ -248,10 +261,8 @@ class XLearner:
         return np.array([importances_map.get(i, 0.0) for i in range(n)])
 
     def predict(self, X) -> np.ndarray:
-        x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(
-            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
-        )
+        flat_x, rows, cols = _convert_predict_covariates(X, self.cat_mapping)
+        return self.learner.predict(flat_x, rows, cols)
 
 
 # ---------------------------------------------------------------------------
@@ -271,19 +282,24 @@ class DRLearner:
         self.budget = budget
         self._params = _prepare_params(budget, kwargs)
         self._params["propensity_budget"] = propensity_budget
-        self.learner = RustDRLearner(**self._params)
+        self.learner = RustDRLearner(**_rust_init_params(self._params))
         self._n_features: Optional[int] = None
+        self.feature_names_in_: Optional[List[str]] = None
+        self.cat_mapping: Dict[str, Any] = {}
 
     def fit(self, X, w, y) -> Self:
-        x_arr = np.asarray(X, dtype=float, order="F")
-        self._n_features = x_arr.shape[1]
-        self.learner.fit(
-            x_arr.ravel(order="F"),
-            x_arr.shape[0],
-            x_arr.shape[1],
-            _validate_binary_treatment(w),
-            np.asarray(y, dtype=float),
+        w_arr = _validate_binary_treatment(w)
+        y_arr = np.ascontiguousarray(y, dtype=np.float64)
+        features, flat_x, rows, cols, cat_idx, cat_map = _convert_fit_covariates(
+            X, self._params["categorical_features"], self._params["max_cat"]
         )
+        self.feature_names_in_ = features
+        self.cat_mapping = cat_map or {}
+        self._n_features = cols
+        self.learner = RustDRLearner(
+            **_rust_init_params(self._params, features, cat_idx)
+        )
+        self.learner.fit(flat_x, rows, cols, w_arr, y_arr)
         return self
 
     @property
@@ -294,7 +310,5 @@ class DRLearner:
         return np.array([importances_map.get(i, 0.0) for i in range(n)])
 
     def predict(self, X) -> np.ndarray:
-        x_arr = np.asarray(X, dtype=float, order="F")
-        return self.learner.predict(
-            x_arr.ravel(order="F"), x_arr.shape[0], x_arr.shape[1]
-        )
+        flat_x, rows, cols = _convert_predict_covariates(X, self.cat_mapping)
+        return self.learner.predict(flat_x, rows, cols)

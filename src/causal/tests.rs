@@ -466,10 +466,10 @@ mod causal_tests {
         let w_res = vec![1.0, 2.0];
         let obj = DMLObjective::new(y_res, w_res);
 
-        // theta = 0 → loss = (2-0)^2 + (4-0)^2 = [4, 16]
+        // theta = 0 → loss = 0.5 * [(2-0)^2, (4-0)^2] = [2, 8]
         let loss = obj.loss(&[0.0; 2], &[0.0, 0.0], None, None);
-        assert!((loss[0] - 4.0).abs() < 1e-5);
-        assert!((loss[1] - 16.0).abs() < 1e-5);
+        assert!((loss[0] - 2.0).abs() < 1e-5);
+        assert!((loss[1] - 8.0).abs() < 1e-5);
 
         // theta = 2 → loss = (2-2*1)^2 + (4-2*2)^2 = [0, 0]
         let loss = obj.loss(&[0.0; 2], &[2.0, 2.0], None, None);
@@ -518,7 +518,9 @@ mod causal_tests {
         let mut y = Vec::with_capacity(n);
         let mut state: u64 = 12345;
         let mut next_u = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((state >> 11) as f64) / ((1u64 << 53) as f64)
         };
         let x0: Vec<f64> = (0..n).map(|_| 2.0 * next_u() - 1.0).collect();
@@ -560,7 +562,11 @@ mod causal_tests {
 
         dml.fit(&matrix, &w, &y).unwrap();
         assert!((dml.ate - 2.0).abs() < 0.25, "ATE should be near 2.0, got {}", dml.ate);
-        assert!(dml.ate_se > 0.01, "Orthogonal SE must reflect residual noise, got {}", dml.ate_se);
+        assert!(
+            dml.ate_se > 0.01,
+            "Orthogonal SE must reflect residual noise, got {}",
+            dml.ate_se
+        );
         assert!(
             dml.ate_ci_lower < 2.0 && 2.0 < dml.ate_ci_upper,
             "95% CI [{}, {}] should cover true ATE 2.0",

@@ -3,6 +3,14 @@
 
 use crate::{objective::ObjectiveFunction, utils::weighted_median};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
+
+thread_local! {
+    /// Thread-local cache of the current round's adaptive `delta`, updated by
+    /// `loss`, `gradient`, `gradient_and_loss`, `gradient_and_loss_into`, and
+    /// `sync_adaptive_delta` so `loss_single` stays scale-equivariant during tree growth.
+    static LAST_ADAPTIVE_DELTA: Cell<f64> = const { Cell::new(1.0) };
+}
 
 /// Adaptive Huber Loss — delta is derived from the `quantile` of the
 /// absolute-error distribution at each evaluation.
@@ -11,17 +19,21 @@ pub struct AdaptiveHuberLoss {
     pub quantile: Option<f64>,
 }
 
-/// Compute the adaptive delta: the `alpha`-quantile of |y - yhat|.
+/// Compute the adaptive delta in `O(n)` via `select_nth_unstable_by` and cache it
+/// for subsequent `loss_single` evaluations on the calling thread.
 #[inline]
-fn adaptive_delta(y: &[f64], yhat: &[f64], alpha: f64) -> f64 {
+pub(crate) fn adaptive_delta(y: &[f64], yhat: &[f64], alpha: f64) -> f64 {
     let n = y.len();
     if n == 0 {
         return 0.0;
     }
     let mut abs_res: Vec<f64> = y.iter().zip(yhat).map(|(&yi, &yh)| (yi - yh).abs()).collect();
-    abs_res.sort_by(|a, b| a.total_cmp(b));
     let idx = (((n as f64) * alpha).floor().max(0.0) as usize).min(n - 1);
-    abs_res[idx]
+    let (_, &mut delta, _) = abs_res.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    if delta.is_finite() {
+        LAST_ADAPTIVE_DELTA.with(|c| c.set(delta));
+    }
+    delta
 }
 
 impl ObjectiveFunction for AdaptiveHuberLoss {
@@ -228,10 +240,7 @@ impl ObjectiveFunction for AdaptiveHuberLoss {
 impl AdaptiveHuberLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        // We use a fixed delta of 1.0 as a heuristic during tree-growth
-        // to ensure stability and performance. The true adaptive delta
-        // is used during gradient and global loss calculation at the start of each iteration.
-        let delta = 1.0;
+        let delta = LAST_ADAPTIVE_DELTA.with(|c| c.get());
         let r = y - yhat;
         let ar = r.abs();
         let l = if ar <= delta {

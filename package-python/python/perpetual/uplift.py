@@ -264,17 +264,33 @@ class UpliftBooster:
 
     def to_json(self) -> str:
         """Serialize model to JSON string."""
-        return self.booster.json_dump()
+        import json
+
+        data = json.loads(self.booster.json_dump())
+        data["_py_metadata"] = {
+            "feature_names_in_": getattr(self, "feature_names_in_", None),
+            "n_features_": getattr(self, "n_features_", 0),
+            "cat_mapping": {
+                k: list(v) for k, v in getattr(self, "cat_mapping", {}).items()
+            },
+        }
+        return json.dumps(data)
 
     @classmethod
     def from_json(cls, json_str: str) -> "UpliftBooster":
         """Deserialize model from JSON string."""
+        import json
+
         obj = cls.__new__(cls)
         obj.booster = CrateUpliftBooster.from_json(json_str)
-        obj.outcome_budget = None
-        obj.propensity_budget = None
-        obj.effect_budget = None
-        obj.feature_names_in_ = None
-        obj.n_features_ = 0
-        obj.cat_mapping = {}
+        raw = json.loads(json_str)
+        meta = raw.get("_py_metadata", {})
+        obj.outcome_budget = raw.get("outcome_model", {}).get("cfg", {}).get("budget")
+        obj.propensity_budget = (
+            raw.get("propensity_model", {}).get("cfg", {}).get("budget")
+        )
+        obj.effect_budget = raw.get("effect_model", {}).get("cfg", {}).get("budget")
+        obj.feature_names_in_ = meta.get("feature_names_in_")
+        obj.n_features_ = meta.get("n_features_", 0)
+        obj.cat_mapping = meta.get("cat_mapping", {})
         return obj

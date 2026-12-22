@@ -13,7 +13,7 @@ pub struct QuantileLoss {
 impl ObjectiveFunction for QuantileLoss {
     #[inline]
     fn loss(&self, y: &[f64], yhat: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> Vec<f32> {
-        let q = self.quantile.unwrap();
+        let q = self.quantile.unwrap_or(0.5);
         match sample_weight {
             Some(sample_weight) => y
                 .iter()
@@ -45,7 +45,7 @@ impl ObjectiveFunction for QuantileLoss {
         sample_weight: Option<&[f64]>,
         _group: Option<&[u64]>,
     ) -> (Vec<f32>, Option<Vec<f32>>) {
-        let quantile = self.quantile.unwrap() as f32;
+        let quantile = self.quantile.unwrap_or(0.5) as f32;
         let len = y.len();
         let mut g = Vec::with_capacity(len);
 
@@ -82,14 +82,21 @@ impl ObjectiveFunction for QuantileLoss {
 
     #[inline]
     fn initial_value(&self, y: &[f64], sample_weight: Option<&[f64]>, _group: Option<&[u64]>) -> f64 {
+        if y.is_empty() {
+            return 0.0;
+        }
+        let q = self.quantile.unwrap_or(0.5);
         match sample_weight {
             Some(sample_weight) => {
                 let mut indices = (0..y.len()).collect::<Vec<_>>();
-                indices.sort_by(|&a, &b| y[a].total_cmp(&y[b]));
+                indices.sort_unstable_by(|&a, &b| y[a].total_cmp(&y[b]));
                 let w_tot: f64 = sample_weight.iter().sum();
-                let w_target = w_tot * self.quantile.unwrap();
+                if w_tot <= 0.0 {
+                    return y[indices[y.len() / 2]];
+                }
+                let w_target = w_tot * q;
                 let mut w_cum = 0.0_f64;
-                let mut init_value = f64::NAN;
+                let mut init_value = y[*indices.last().unwrap()];
                 for i in indices {
                     w_cum += sample_weight[i];
                     if w_cum >= w_target {
@@ -100,20 +107,12 @@ impl ObjectiveFunction for QuantileLoss {
                 init_value
             }
             None => {
-                let mut indices = (0..y.len()).collect::<Vec<_>>();
-                indices.sort_by(|&a, &b| y[a].total_cmp(&y[b]));
-                let w_tot: f64 = y.len() as f64;
-                let w_target = w_tot * self.quantile.unwrap();
-                let mut w_cum = 0.0_f64;
-                let mut init_value = f64::NAN;
-                for i in indices {
-                    w_cum += 1.0;
-                    if w_cum >= w_target {
-                        init_value = y[i];
-                        break;
-                    }
-                }
-                init_value
+                let mut vals = y.to_vec();
+                let k = ((vals.len() as f64 * q).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(vals.len() - 1);
+                let (_, &mut val, _) = vals.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                val
             }
         }
     }
@@ -129,7 +128,7 @@ impl ObjectiveFunction for QuantileLoss {
         sample_weight: Option<&[f64]>,
         _group: Option<&[u64]>,
     ) -> (Vec<f32>, Option<Vec<f32>>, Vec<f32>) {
-        let q = self.quantile.unwrap();
+        let q = self.quantile.unwrap_or(0.5);
         let q32 = q as f32;
         let len = y.len();
         let mut g = Vec::with_capacity(len);
@@ -178,7 +177,7 @@ impl ObjectiveFunction for QuantileLoss {
         hess: &mut Option<Vec<f32>>,
         loss: &mut [f32],
     ) {
-        let q = self.quantile.unwrap();
+        let q = self.quantile.unwrap_or(0.5);
         let q32 = q as f32;
         let len = y.len();
         match sample_weight {
@@ -224,7 +223,7 @@ impl ObjectiveFunction for QuantileLoss {
 impl QuantileLoss {
     #[inline]
     pub fn loss_single(&self, y: f64, yhat: f64, sample_weight: Option<f64>) -> f32 {
-        let q = self.quantile.unwrap();
+        let q = self.quantile.unwrap_or(0.5);
         let s = y - yhat;
         let l = if s >= 0.0 { q * s } else { (q - 1.0) * s };
         match sample_weight {

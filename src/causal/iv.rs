@@ -156,9 +156,15 @@ impl IVBooster {
     /// 3. Stage 2: Estimate $Y = E[Y | X, \hat{W}, V]$.
     ///    - $V$ acts as a control for endogeneity.
     pub fn fit(&mut self, x: &Matrix<f64>, z: &Matrix<f64>, y: &[f64], w: &[f64]) -> Result<(), PerpetualError> {
-        // --- Stage 1: Treatment Model ---
-        // Predict W using X and Z.
         let rows = x.rows;
+        if rows == 0 || z.rows != rows || y.len() != rows || w.len() != rows {
+            return Err(PerpetualError::InvalidParameter(
+                "rows".to_string(),
+                "x.rows == z.rows == y.len() == w.len() > 0".to_string(),
+                format!("x.rows={rows}, z.rows={}, y.len={}, w.len={}", z.rows, y.len(), w.len()),
+            ));
+        }
+
         let x_cols = x.cols;
         let z_cols = z.cols;
         let total_cols_s1 = x_cols + z_cols;
@@ -168,24 +174,91 @@ impl IVBooster {
         stage1_data.extend_from_slice(z.data);
 
         let matrix_stage1 = Matrix::new(&stage1_data, rows, total_cols_s1);
+        let stage1_is_logloss = matches!(self.treatment_model.cfg.objective, Objective::LogLoss);
 
+        // Fit full-sample Stage 1 model so `self.treatment_model` is populated.
         self.treatment_model.fit(&matrix_stage1, w, None, None)?;
 
-        // Predict W_hat and compute residuals V
-        let w_hat = self.treatment_model.predict(&matrix_stage1, true);
+        // Compute out-of-fold W_hat and control-function residual V = W - W_hat to prevent
+        // in-sample Stage-1 overfitting from confounding Stage-2 identification.
+        let k_folds = 5.min(rows / 2);
+        let w_hat = if k_folds >= 2 {
+            let mut w_oof = vec![0.0; rows];
+            let splits = if stage1_is_logloss {
+                crate::causal::stratified_kfold_indices(w, k_folds, self.treatment_model.cfg.seed)
+            } else {
+                crate::causal::kfold_indices(rows, k_folds, self.treatment_model.cfg.seed)
+            };
+            let mut s1_tpl = self.treatment_model.clone();
+            s1_tpl.trees.clear();
+            s1_tpl.cfg.reset = Some(true);
+
+            for (train_idx, test_idx) in &splits {
+                let train_s1 = crate::causal::subset_matrix_data(&matrix_stage1, train_idx);
+                let train_w: Vec<f64> = train_idx.iter().map(|&i| w[i]).collect();
+                let m_train = Matrix::new(&train_s1, train_idx.len(), total_cols_s1);
+
+                let test_s1 = crate::causal::subset_matrix_data(&matrix_stage1, test_idx);
+                let m_test = Matrix::new(&test_s1, test_idx.len(), total_cols_s1);
+
+                let preds = if stage1_is_logloss {
+                    let has_both = train_w.contains(&0.0) && train_w.iter().any(|&wi| wi != 0.0);
+                    if has_both {
+                        let mut m_s1 = s1_tpl.clone();
+                        m_s1.fit(&m_train, &train_w, None, None)?;
+                        m_s1.predict_proba(&m_test, true, false)
+                    } else {
+                        let mean_w = train_w.iter().sum::<f64>() / (train_w.len() as f64);
+                        vec![mean_w.clamp(1e-3, 1.0 - 1e-3); test_idx.len()]
+                    }
+                } else {
+                    let mut m_s1 = s1_tpl.clone();
+                    m_s1.fit(&m_train, &train_w, None, None)?;
+                    m_s1.predict(&m_test, true)
+                };
+
+                for (j, &orig) in test_idx.iter().enumerate() {
+                    w_oof[orig] = preds[j];
+                }
+            }
+            w_oof
+        } else if stage1_is_logloss {
+            self.treatment_model.predict_proba(&matrix_stage1, true, false)
+        } else {
+            self.treatment_model.predict(&matrix_stage1, true)
+        };
+
         let v_res: Vec<f64> = w.iter().zip(w_hat.iter()).map(|(wi, what)| wi - what).collect();
 
+        // Filter Stage-2 feature-indexed configs to covariates `< x_cols` (since columns
+        // `x_cols` and `x_cols + 1` are continuous `W_hat` and `V`, not Stage-1 instruments `Z`).
+        if let Some(ref mut cats) = self.outcome_model.cfg.categorical_features {
+            cats.retain(|&c| c < x_cols);
+        }
+        if let Some(ref mut mono) = self.outcome_model.cfg.monotone_constraints {
+            mono.retain(|&c, _| c < x_cols);
+        }
+        self.outcome_model
+            .cfg
+            .terminate_missing_features
+            .retain(|&c| c < x_cols);
+        if let Some(ref mut groups) = self.outcome_model.cfg.interaction_constraints {
+            for g in groups.iter_mut() {
+                g.retain(|&c| c < x_cols);
+                g.push(x_cols);
+                g.push(x_cols + 1);
+            }
+        }
+
         // --- Stage 2: Outcome Model (Control Function) ---
-        // Predict Y using X, W_hat, and V.
         // Stage 2 Features: [X, W_hat, V]
         let mut stage2_data = Vec::with_capacity(x.data.len() + w_hat.len() + v_res.len());
         stage2_data.extend_from_slice(x.data);
         stage2_data.extend_from_slice(&w_hat);
         stage2_data.extend_from_slice(&v_res);
 
-        let matrix_stage2 = Matrix::new(&stage2_data, rows, x_cols + 2); // X + W_hat + V
+        let matrix_stage2 = Matrix::new(&stage2_data, rows, x_cols + 2);
 
-        // Fit Stage 2
         self.outcome_model.fit(&matrix_stage2, y, None, None)?;
 
         Ok(())
