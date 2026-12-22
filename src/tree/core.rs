@@ -4,7 +4,7 @@
 //! for growing, fitting, and evaluating it.
 use crate::data::{JaggedMatrix, Matrix};
 use crate::grower::Grower;
-use crate::histogram::{NodeHistogram, update_histogram_seeded};
+use crate::histogram::{NodeHistogram, update_histogram_seeded_unchecked};
 use crate::node::{Node, NodeType, SplittableNode};
 use crate::objective::{Objective, ObjectiveFunction};
 use crate::partial_dependence::tree_partial_dependence;
@@ -264,6 +264,140 @@ impl Tree {
         &mut self,
         objective_function: &Objective,
         data: &Matrix<u16>,
+        index: Vec<usize>,
+        col_index: &[usize],
+        grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        splitter: &T,
+        pool: &ThreadPool,
+        target_loss_decrement: Option<f32>,
+        loss: &[f32],
+        y: &[f64],
+        yhat: &[f64],
+        sample_weight: Option<&[f64]>,
+        group: Option<&[u64]>,
+        is_const_hess: bool,
+        hist_tree: &mut [NodeHistogram],
+        cat_index: Option<&HashSet<usize>>,
+        split_info_slice: &mut SplitInfoSlice,
+        n_nodes_alloc: usize,
+        save_node_stats: bool,
+        cuts: &JaggedMatrix<f64>,
+        seed: u64,
+        loss_decr: &mut [f32],
+    ) {
+        assert!(
+            !hist_tree.is_empty() && n_nodes_alloc <= hist_tree.len(),
+            "n_nodes_alloc ({n_nodes_alloc}) must be in 1..=hist_tree.len() ({})",
+            hist_tree.len()
+        );
+        let active_nodes = n_nodes_alloc.max(1);
+        assert!(
+            col_index.len() <= split_info_slice.data.len(),
+            "col_index length ({}) exceeds split_info_slice length ({})",
+            col_index.len(),
+            split_info_slice.data.len()
+        );
+        for h in &hist_tree[..active_nodes] {
+            assert!(
+                col_index.len() <= h.data.len(),
+                "col_index length ({}) exceeds node histogram feature count ({})",
+                col_index.len(),
+                h.data.len()
+            );
+        }
+        for &col in col_index {
+            assert!(
+                col < data.cols && col < cuts.cols,
+                "column index {col} is out of bounds for data.cols={} / cuts.cols={}",
+                data.cols,
+                cuts.cols
+            );
+        }
+        assert!(
+            loss_decr.len() >= y.len(),
+            "loss_decr length ({}) must be >= y.len() ({})",
+            loss_decr.len(),
+            y.len()
+        );
+        if !index.is_empty() {
+            let max_row = index.iter().copied().fold(0usize, usize::max);
+            let mut min_buf = data.rows.min(grad.len());
+            if let Some(ref h) = hess {
+                min_buf = min_buf.min(h.len());
+            }
+            if target_loss_decrement.is_some() {
+                min_buf = min_buf
+                    .min(y.len())
+                    .min(yhat.len())
+                    .min(loss.len())
+                    .min(loss_decr.len());
+                if let Some(sw) = sample_weight {
+                    min_buf = min_buf.min(sw.len());
+                }
+            }
+            assert!(
+                max_row < min_buf,
+                "row index {max_row} in index is out of bounds for slice length {min_buf}"
+            );
+            for (j, &col) in col_index.iter().enumerate() {
+                let cut_len = cuts.get_col(col).len();
+                let mut min_bins = cut_len;
+                for h in &hist_tree[..active_nodes] {
+                    min_bins = min_bins.min(h.data[j].data.len());
+                }
+                assert!(min_bins > 0, "histogram for column {col} has 0 bins");
+                let feature = data.get_col(col);
+                let max_bin = if index.len() * 2 > max_row {
+                    feature[..=max_row].iter().copied().fold(0u16, u16::max) as usize
+                } else {
+                    index.iter().map(|&r| feature[r] as usize).fold(0usize, usize::max)
+                };
+                assert!(
+                    max_bin < min_bins,
+                    "bin value {max_bin} in column {col} is out of bounds for histogram with {min_bins} bins"
+                );
+            }
+        }
+        // SAFETY: All slice bounds, node capacities, row indices, column indices, and bin IDs
+        // were just validated for the lifetime of this tree fit.
+        unsafe {
+            self.fit_unchecked(
+                objective_function,
+                data,
+                index,
+                col_index,
+                grad,
+                hess,
+                splitter,
+                pool,
+                target_loss_decrement,
+                loss,
+                y,
+                yhat,
+                sample_weight,
+                group,
+                is_const_hess,
+                hist_tree,
+                cat_index,
+                split_info_slice,
+                n_nodes_alloc,
+                save_node_stats,
+                cuts,
+                seed,
+                loss_decr,
+            );
+        }
+    }
+
+    /// Internal zero-overhead tree fitting entry point used by `PerpetualBooster` where
+    /// binned data, row indices, gradients, hessians, and histogram arena sizes are
+    /// guaranteed valid by construction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn fit_unchecked<T: Splitter>(
+        &mut self,
+        objective_function: &Objective,
+        data: &Matrix<u16>,
         mut index: Vec<usize>,
         col_index: &[usize],
         grad: &mut [f32],
@@ -291,20 +425,22 @@ impl Tree {
         self.max_generalization = 0.0;
         objective_function.sync_adaptive_delta(y, yhat);
 
-        let root_hist = unsafe { hist_tree.get_unchecked_mut(0) };
-        update_histogram_seeded(
-            root_hist,
-            0,
-            index.len(),
-            data,
-            grad,
-            hess.as_deref(),
-            &index,
-            col_index,
-            Some(cuts),
-            pool,
-            seed,
-        );
+        let root_hist = &mut hist_tree[0];
+        unsafe {
+            update_histogram_seeded_unchecked(
+                root_hist,
+                0,
+                index.len(),
+                data,
+                grad,
+                hess.as_deref(),
+                &index,
+                col_index,
+                Some(cuts),
+                pool,
+                seed,
+            );
+        }
 
         let root_node = create_root_node(&index, grad, hess.as_deref());
         self.nodes.clear();
@@ -363,23 +499,25 @@ impl Tree {
                 None
             };
 
-            let new_nodes = splitter.split_node(
-                &n_nodes,
-                &mut node,
-                &mut index,
-                col_index,
-                cuts,
-                data,
-                grad,
-                hess.as_deref_mut(),
-                pool,
-                is_const_hess,
-                hist_tree,
-                cat_index,
-                split_info_slice,
-                allowed.as_ref(),
-                seed,
-            );
+            let new_nodes = unsafe {
+                splitter.split_node_unchecked(
+                    &n_nodes,
+                    &mut node,
+                    &mut index,
+                    col_index,
+                    cuts,
+                    data,
+                    grad,
+                    hess.as_deref_mut(),
+                    pool,
+                    is_const_hess,
+                    hist_tree,
+                    cat_index,
+                    split_info_slice,
+                    allowed.as_ref(),
+                    seed,
+                )
+            };
 
             let n_new_nodes = new_nodes.len();
             if n_new_nodes == 0 {

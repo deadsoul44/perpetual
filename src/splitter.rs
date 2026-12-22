@@ -8,18 +8,18 @@ use crate::constants::{GENERALIZATION_THRESHOLD, HESSIAN_EPS};
 use crate::constraints::{Constraint, ConstraintMap};
 use crate::data::{FloatData, JaggedMatrix, Matrix};
 use crate::histogram::{
-    FeatureHistogram, NodeHistogram, update_histogram_and_subtract_seeded, update_two_histograms_and_subtract_seeded,
+    NodeHistogram, update_histogram_and_subtract_seeded, update_histogram_and_subtract_seeded_unchecked,
+    update_two_histograms_and_subtract_seeded, update_two_histograms_and_subtract_seeded_unchecked,
 };
 use crate::node::{NodeType, SplittableNode};
 use crate::tree::Tree;
 use crate::utils::{
     bound_to_parent, constrained_weight, constrained_weight_const_hess, cull_gain, gain_given_weight,
-    gain_given_weight_const_hess, pivot_on_split, pivot_on_split_const_hess, pivot_on_split_exclude_missing,
-    pivot_on_split_exclude_missing_const_hess,
+    gain_given_weight_const_hess, pivot_on_split, pivot_on_split_const_hess, pivot_on_split_const_hess_unchecked,
+    pivot_on_split_exclude_missing, pivot_on_split_exclude_missing_const_hess, pivot_on_split_unchecked,
 };
 use rayon::{ThreadPool, prelude::*};
 use std::borrow::BorrowMut;
-use std::cell::UnsafeCell;
 use std::collections::HashSet;
 
 #[inline]
@@ -61,48 +61,35 @@ impl Default for SplitInfo {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub struct SplitInfoSlice<'a> {
-    pub data: &'a [UnsafeCell<SplitInfo>],
+    pub data: &'a mut [SplitInfo],
 }
-
-unsafe impl<'a> Send for SplitInfoSlice<'a> {}
-unsafe impl<'a> Sync for SplitInfoSlice<'a> {}
 
 impl<'a> SplitInfoSlice<'a> {
     pub fn new(data: &'a mut [SplitInfo]) -> Self {
-        let ptr = data as *mut [SplitInfo] as *const [UnsafeCell<SplitInfo>];
-        Self { data: unsafe { &*ptr } }
+        Self { data }
     }
-    /// # Safety
-    ///
-    /// Calling this function is **safe** if and only if `i` is a valid index for the internal data.
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn get_mut(&self, i: usize) -> &mut SplitInfo {
-        unsafe { self.data[i].get().as_mut().unwrap() }
+
+    #[inline]
+    pub fn get_mut(&mut self, i: usize) -> &mut SplitInfo {
+        &mut self.data[i]
     }
-    /// # Safety
-    ///
-    /// Calling this function is **unsafe**. The caller must ensure that the internal
-    /// `self.data` is not empty. If `self.data` is empty, this function will panic
-    /// due to the `unwrap()` calls.
-    ///
-    /// The returned `&mut SplitInfo` is a mutable reference to an element within the internal
-    /// data. The caller must not move, drop, or invalidate this reference.
-    pub unsafe fn best_split_info(&mut self) -> &mut SplitInfo {
-        unsafe {
-            self.data
-                .iter()
-                .max_by(|s1, s2| {
-                    let g1 = s1.get().as_ref().unwrap().split_gain;
-                    let g2 = s2.get().as_ref().unwrap().split_gain;
-                    g1.total_cmp(&g2)
-                })
-                .unwrap()
-                .get()
-                .as_mut()
-                .unwrap()
-        }
+
+    #[inline]
+    pub fn best_split_info(&mut self) -> &mut SplitInfo {
+        self.data
+            .iter_mut()
+            .max_by(|s1, s2| s1.split_gain.total_cmp(&s2.split_gain))
+            .expect("SplitInfoSlice must not be empty")
+    }
+
+    #[inline]
+    pub(crate) fn best_split_info_prefix(&mut self, len: usize) -> &mut SplitInfo {
+        self.data[..len]
+            .iter_mut()
+            .max_by(|s1, s2| s1.split_gain.total_cmp(&s2.split_gain))
+            .expect("SplitInfoSlice prefix must not be empty")
     }
 }
 
@@ -197,56 +184,63 @@ pub trait Splitter {
         let missing_node_treatment = self.get_missing_node_treatment();
         let force_children_to_bound_parent = self.get_force_children_to_bound_parent();
 
-        let hist_node = unsafe { hist_tree.get_unchecked(node.num) };
+        let hist_node = &hist_tree[node.num];
+        let n_cols = col_index.len();
+        assert!(
+            n_cols <= hist_node.data.len() && n_cols <= split_info_slice.data.len(),
+            "col_index length ({n_cols}) exceeds histogram features ({}) or split_info_slice ({})",
+            hist_node.data.len(),
+            split_info_slice.data.len()
+        );
 
         // Resolve function pointer once, outside the loop
         let best_feature_split = best_feature_split_callables(is_const_hess);
 
-        if pool.current_num_threads() > 1 && col_index.len() > 16 {
-            let sis = *split_info_slice;
+        if pool.current_num_threads() > 1 && n_cols > 16 {
+            let sis_slice = &mut split_info_slice.data[..n_cols];
             pool.install(|| {
-                col_index.par_iter().enumerate().for_each(|(feat_idx, &feature)| {
-                    if allowed_features.is_some_and(|allowed| !allowed.contains(&feature)) {
-                        unsafe {
-                            let split_info = sis.get_mut(feat_idx);
+                col_index.par_iter().zip(sis_slice.par_iter_mut()).enumerate().for_each(
+                    |(feat_idx, (&feature, split_info))| {
+                        if allowed_features.is_some_and(|allowed| !allowed.contains(&feature)) {
                             split_info.split_gain = -1.0;
+                            return;
                         }
-                        return;
-                    }
-                    let col_cuts = cuts.get_col(feature);
-                    let fh = hist_node.data.get(feat_idx).unwrap().sub_view(col_cuts.len());
-                    best_feature_split(
-                        node,
-                        feat_idx,
-                        feature,
-                        &fh,
-                        col_cuts,
-                        cat_index,
-                        constraint_map.get(&feature),
-                        force_children_to_bound_parent,
-                        missing_node_treatment,
-                        allow_missing_splits,
-                        create_missing_branch,
-                        &sis,
-                    );
-                });
+                        let col_cuts = cuts.get_col(feature);
+                        let fh_bins = hist_node.data[feat_idx].sub_slice(col_cuts.len());
+                        best_feature_split(
+                            node,
+                            feat_idx,
+                            feature,
+                            fh_bins,
+                            col_cuts,
+                            cat_index,
+                            constraint_map.get(&feature),
+                            force_children_to_bound_parent,
+                            missing_node_treatment,
+                            allow_missing_splits,
+                            create_missing_branch,
+                            split_info,
+                        );
+                    },
+                );
             });
         } else {
-            for (feat_idx, &feature) in col_index.iter().enumerate() {
+            for (feat_idx, (&feature, split_info)) in col_index
+                .iter()
+                .zip(split_info_slice.data[..n_cols].iter_mut())
+                .enumerate()
+            {
                 if allowed_features.is_some_and(|allowed| !allowed.contains(&feature)) {
-                    unsafe {
-                        let split_info = split_info_slice.get_mut(feat_idx);
-                        split_info.split_gain = -1.0;
-                    }
+                    split_info.split_gain = -1.0;
                     continue;
                 }
                 let col_cuts = cuts.get_col(feature);
-                let fh = hist_node.data.get(feat_idx).unwrap().sub_view(col_cuts.len());
+                let fh_bins = hist_node.data[feat_idx].sub_slice(col_cuts.len());
                 best_feature_split(
                     node,
                     feat_idx,
                     feature,
-                    &fh,
+                    fh_bins,
                     col_cuts,
                     cat_index,
                     constraint_map.get(&feature),
@@ -254,7 +248,7 @@ pub trait Splitter {
                     missing_node_treatment,
                     allow_missing_splits,
                     create_missing_branch,
-                    split_info_slice,
+                    split_info,
                 );
             }
         }
@@ -276,9 +270,39 @@ pub trait Splitter {
         grad: &mut [f32],
         hess: Option<&mut [f32]>,
         pool: &ThreadPool,
-        hist_tree: &[NodeHistogram],
+        hist_tree: &mut [NodeHistogram],
         seed: u64,
     ) -> Vec<SplittableNode>;
+
+    /// Internal trusted counterpart of [`Splitter::handle_split_info`] where slice bounds,
+    /// row indices, and bin IDs have already been validated at the tree entry point.
+    ///
+    /// # Safety
+    /// Caller must ensure `node.start_idx..node.stop_idx` is in bounds for `index`, all row
+    /// indices in `index` are `< min(data.rows, grad.len(), hess_len)`, `split_info.split_feature`
+    /// and `col_index` entries are `< data.cols` / `cuts.cols`, all bin IDs in `data` are `< n_bins`,
+    /// and child node indices are distinct and `< hist_tree.len()`.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn handle_split_info_unchecked(
+        &self,
+        split_info: &mut SplitInfo,
+        n_nodes: &usize,
+        node: &mut SplittableNode,
+        index: &mut [usize],
+        col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
+        data: &Matrix<u16>,
+        grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        pool: &ThreadPool,
+        hist_tree: &mut [NodeHistogram],
+        seed: u64,
+    ) -> Vec<SplittableNode> {
+        self.handle_split_info(
+            split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
+        )
+    }
 
     /// Split the node, if we cant find a best split, we will need to
     /// return an empty vector, this node is a leaf.
@@ -295,12 +319,15 @@ pub trait Splitter {
         hess: Option<&mut [f32]>,
         pool: &ThreadPool,
         is_const_hess: bool,
-        hist_tree: &[NodeHistogram],
+        hist_tree: &mut [NodeHistogram],
         cat_index: Option<&HashSet<usize>>,
         split_info_slice: &mut SplitInfoSlice,
         allowed_features: Option<&HashSet<usize>>,
         seed: u64,
     ) -> Vec<SplittableNode> {
+        if col_index.is_empty() {
+            return Vec::new();
+        }
         self.best_split(
             node,
             col_index,
@@ -313,12 +340,64 @@ pub trait Splitter {
             allowed_features,
         );
 
-        let split_info = unsafe { split_info_slice.best_split_info() };
+        let split_info = split_info_slice.best_split_info_prefix(col_index.len());
 
         if split_info.split_gain > 0.0 {
             self.handle_split_info(
                 split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
             )
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Internal trusted counterpart of [`Splitter::split_node`].
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Splitter::handle_split_info_unchecked`].
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn split_node_unchecked(
+        &self,
+        n_nodes: &usize,
+        node: &mut SplittableNode,
+        index: &mut [usize],
+        col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
+        data: &Matrix<u16>,
+        grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        pool: &ThreadPool,
+        is_const_hess: bool,
+        hist_tree: &mut [NodeHistogram],
+        cat_index: Option<&HashSet<usize>>,
+        split_info_slice: &mut SplitInfoSlice,
+        allowed_features: Option<&HashSet<usize>>,
+        seed: u64,
+    ) -> Vec<SplittableNode> {
+        if col_index.is_empty() {
+            return Vec::new();
+        }
+        self.best_split(
+            node,
+            col_index,
+            cuts,
+            is_const_hess,
+            hist_tree,
+            pool,
+            cat_index,
+            split_info_slice,
+            allowed_features,
+        );
+
+        let split_info = split_info_slice.best_split_info_prefix(col_index.len());
+
+        if split_info.split_gain > 0.0 {
+            unsafe {
+                self.handle_split_info_unchecked(
+                    split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
+                )
+            }
         } else {
             Vec::new()
         }
@@ -461,9 +540,53 @@ impl Splitter for MissingBranchSplitter {
         cuts: &JaggedMatrix<f64>,
         data: &Matrix<u16>,
         grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        pool: &ThreadPool,
+        hist_tree: &mut [NodeHistogram],
+        seed: u64,
+    ) -> Vec<SplittableNode> {
+        self.handle_split_info_impl::<false>(
+            split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
+        )
+    }
+
+    unsafe fn handle_split_info_unchecked(
+        &self,
+        split_info: &mut SplitInfo,
+        n_nodes: &usize,
+        node: &mut SplittableNode,
+        index: &mut [usize],
+        col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
+        data: &Matrix<u16>,
+        grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        pool: &ThreadPool,
+        hist_tree: &mut [NodeHistogram],
+        seed: u64,
+    ) -> Vec<SplittableNode> {
+        self.handle_split_info_impl::<true>(
+            split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
+        )
+    }
+}
+
+impl MissingBranchSplitter {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_split_info_impl<const TRUSTED: bool>(
+        &self,
+        split_info: &mut SplitInfo,
+        n_nodes: &usize,
+        node: &mut SplittableNode,
+        index: &mut [usize],
+        col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
+        data: &Matrix<u16>,
+        grad: &mut [f32],
         mut hess: Option<&mut [f32]>,
         pool: &ThreadPool,
-        hist_tree: &[NodeHistogram],
+        hist_tree: &mut [NodeHistogram],
         seed: u64,
     ) -> Vec<SplittableNode> {
         let missing_child = *n_nodes;
@@ -548,31 +671,38 @@ impl Splitter for MissingBranchSplitter {
         // Build the histograms for the smaller node.
         if n_missing == 0 {
             missing_is_leaf = true;
-            if max_ == 1 {
-                update_histogram_and_subtract_seeded(
-                    hist_tree,
-                    node.num,
-                    right_child,
-                    left_child,
-                    split_idx,
-                    node.stop_idx,
-                    data,
-                    grad,
-                    hess.as_deref(),
-                    index,
-                    col_index,
-                    Some(cuts),
-                    pool,
-                    seed,
-                );
+            let (child_c, update_c, s_start, s_stop) = if max_ == 1 {
+                (right_child, left_child, split_idx, node.stop_idx)
+            } else {
+                (left_child, right_child, missing_split_idx, split_idx)
+            };
+            if TRUSTED {
+                unsafe {
+                    update_histogram_and_subtract_seeded_unchecked(
+                        hist_tree,
+                        node.num,
+                        child_c,
+                        update_c,
+                        s_start,
+                        s_stop,
+                        data,
+                        grad,
+                        hess.as_deref(),
+                        index,
+                        col_index,
+                        Some(cuts),
+                        pool,
+                        seed,
+                    );
+                }
             } else {
                 update_histogram_and_subtract_seeded(
                     hist_tree,
                     node.num,
-                    left_child,
-                    right_child,
-                    missing_split_idx,
-                    split_idx,
+                    child_c,
+                    update_c,
+                    s_start,
+                    s_stop,
                     data,
                     grad,
                     hess.as_deref(),
@@ -583,66 +713,81 @@ impl Splitter for MissingBranchSplitter {
                     seed,
                 );
             }
-        } else if max_ == 0 {
-            update_two_histograms_and_subtract_seeded(
-                hist_tree,
-                node.num,
-                left_child,
-                missing_split_idx,
-                split_idx,
-                right_child,
-                split_idx,
-                node.stop_idx,
-                missing_child,
-                data,
-                grad,
-                hess.as_deref(),
-                index,
-                col_index,
-                Some(cuts),
-                pool,
-                seed,
-            );
-        } else if max_ == 1 {
-            update_two_histograms_and_subtract_seeded(
-                hist_tree,
-                node.num,
-                missing_child,
-                node.start_idx,
-                missing_split_idx,
-                right_child,
-                split_idx,
-                node.stop_idx,
-                left_child,
-                data,
-                grad,
-                hess.as_deref(),
-                index,
-                col_index,
-                Some(cuts),
-                pool,
-                seed,
-            );
         } else {
-            update_two_histograms_and_subtract_seeded(
-                hist_tree,
-                node.num,
-                missing_child,
-                node.start_idx,
-                missing_split_idx,
-                left_child,
-                missing_split_idx,
-                split_idx,
-                right_child,
-                data,
-                grad,
-                hess.as_deref(),
-                index,
-                col_index,
-                Some(cuts),
-                pool,
-                seed,
-            );
+            let (c1, s1, e1, c2, s2, e2, cu) = if max_ == 0 {
+                (
+                    left_child,
+                    missing_split_idx,
+                    split_idx,
+                    right_child,
+                    split_idx,
+                    node.stop_idx,
+                    missing_child,
+                )
+            } else if max_ == 1 {
+                (
+                    missing_child,
+                    node.start_idx,
+                    missing_split_idx,
+                    right_child,
+                    split_idx,
+                    node.stop_idx,
+                    left_child,
+                )
+            } else {
+                (
+                    missing_child,
+                    node.start_idx,
+                    missing_split_idx,
+                    left_child,
+                    missing_split_idx,
+                    split_idx,
+                    right_child,
+                )
+            };
+            if TRUSTED {
+                unsafe {
+                    update_two_histograms_and_subtract_seeded_unchecked(
+                        hist_tree,
+                        node.num,
+                        c1,
+                        s1,
+                        e1,
+                        c2,
+                        s2,
+                        e2,
+                        cu,
+                        data,
+                        grad,
+                        hess.as_deref(),
+                        index,
+                        col_index,
+                        Some(cuts),
+                        pool,
+                        seed,
+                    );
+                }
+            } else {
+                update_two_histograms_and_subtract_seeded(
+                    hist_tree,
+                    node.num,
+                    c1,
+                    s1,
+                    e1,
+                    c2,
+                    s2,
+                    e2,
+                    cu,
+                    data,
+                    grad,
+                    hess.as_deref(),
+                    index,
+                    col_index,
+                    Some(cuts),
+                    pool,
+                    seed,
+                );
+            }
         }
 
         let mut missing_node = SplittableNode::from_node_info(
@@ -751,9 +896,53 @@ impl Splitter for MissingImputerSplitter {
         cuts: &JaggedMatrix<f64>,
         data: &Matrix<u16>,
         grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        pool: &ThreadPool,
+        hist_tree: &mut [NodeHistogram],
+        seed: u64,
+    ) -> Vec<SplittableNode> {
+        self.handle_split_info_impl::<false>(
+            split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
+        )
+    }
+
+    unsafe fn handle_split_info_unchecked(
+        &self,
+        split_info: &mut SplitInfo,
+        n_nodes: &usize,
+        node: &mut SplittableNode,
+        index: &mut [usize],
+        col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
+        data: &Matrix<u16>,
+        grad: &mut [f32],
+        hess: Option<&mut [f32]>,
+        pool: &ThreadPool,
+        hist_tree: &mut [NodeHistogram],
+        seed: u64,
+    ) -> Vec<SplittableNode> {
+        self.handle_split_info_impl::<true>(
+            split_info, n_nodes, node, index, col_index, cuts, data, grad, hess, pool, hist_tree, seed,
+        )
+    }
+}
+
+impl MissingImputerSplitter {
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn handle_split_info_impl<const TRUSTED: bool>(
+        &self,
+        split_info: &mut SplitInfo,
+        n_nodes: &usize,
+        node: &mut SplittableNode,
+        index: &mut [usize],
+        col_index: &[usize],
+        cuts: &JaggedMatrix<f64>,
+        data: &Matrix<u16>,
+        grad: &mut [f32],
         mut hess: Option<&mut [f32]>,
         pool: &ThreadPool,
-        hist_tree: &[NodeHistogram],
+        hist_tree: &mut [NodeHistogram],
         seed: u64,
     ) -> Vec<SplittableNode> {
         let left_child = *n_nodes;
@@ -771,34 +960,64 @@ impl Splitter for MissingImputerSplitter {
             .or(split_info.left_cats.as_deref())
             .unwrap_or(&[]);
 
-        let mut split_idx: usize;
-        match hess {
+        let mut split_idx: usize = match hess {
             Some(ref mut hess_val) => {
-                split_idx = pivot_on_split(
-                    node.start_idx,
-                    node.stop_idx,
-                    index,
-                    grad,
-                    hess_val,
-                    data.get_col(split_info.split_feature),
-                    split_info.split_bin,
-                    missing_right,
-                    train_cats_mask,
-                );
+                if TRUSTED {
+                    unsafe {
+                        pivot_on_split_unchecked(
+                            node.start_idx,
+                            node.stop_idx,
+                            index,
+                            grad,
+                            hess_val,
+                            data.get_col(split_info.split_feature),
+                            split_info.split_bin,
+                            missing_right,
+                            train_cats_mask,
+                        )
+                    }
+                } else {
+                    pivot_on_split(
+                        node.start_idx,
+                        node.stop_idx,
+                        index,
+                        grad,
+                        hess_val,
+                        data.get_col(split_info.split_feature),
+                        split_info.split_bin,
+                        missing_right,
+                        train_cats_mask,
+                    )
+                }
             }
             None => {
-                split_idx = pivot_on_split_const_hess(
-                    node.start_idx,
-                    node.stop_idx,
-                    index,
-                    grad,
-                    data.get_col(split_info.split_feature),
-                    split_info.split_bin,
-                    missing_right,
-                    train_cats_mask,
-                );
+                if TRUSTED {
+                    unsafe {
+                        pivot_on_split_const_hess_unchecked(
+                            node.start_idx,
+                            node.stop_idx,
+                            index,
+                            grad,
+                            data.get_col(split_info.split_feature),
+                            split_info.split_bin,
+                            missing_right,
+                            train_cats_mask,
+                        )
+                    }
+                } else {
+                    pivot_on_split_const_hess(
+                        node.start_idx,
+                        node.stop_idx,
+                        index,
+                        grad,
+                        data.get_col(split_info.split_feature),
+                        split_info.split_bin,
+                        missing_right,
+                        train_cats_mask,
+                    )
+                }
             }
-        }
+        };
 
         // Calculate histograms
         let total_recs = node.stop_idx - node.start_idx;
@@ -807,31 +1026,38 @@ impl Splitter for MissingImputerSplitter {
 
         split_idx += node.start_idx;
 
-        if n_left < n_right {
-            update_histogram_and_subtract_seeded(
-                hist_tree,
-                node.num,
-                left_child,
-                right_child,
-                node.start_idx,
-                split_idx,
-                data,
-                grad,
-                hess.as_deref(),
-                index,
-                col_index,
-                Some(cuts),
-                pool,
-                seed,
-            );
+        let (child_c, update_c, s_start, s_stop) = if n_left < n_right {
+            (left_child, right_child, node.start_idx, split_idx)
+        } else {
+            (right_child, left_child, split_idx, node.stop_idx)
+        };
+        if TRUSTED {
+            unsafe {
+                update_histogram_and_subtract_seeded_unchecked(
+                    hist_tree,
+                    node.num,
+                    child_c,
+                    update_c,
+                    s_start,
+                    s_stop,
+                    data,
+                    grad,
+                    hess.as_deref(),
+                    index,
+                    col_index,
+                    Some(cuts),
+                    pool,
+                    seed,
+                );
+            }
         } else {
             update_histogram_and_subtract_seeded(
                 hist_tree,
                 node.num,
-                right_child,
-                left_child,
-                split_idx,
-                node.stop_idx,
+                child_c,
+                update_c,
+                s_start,
+                s_stop,
                 data,
                 grad,
                 hess.as_deref(),
@@ -874,7 +1100,7 @@ type BestFeatureSplitFn = fn(
     &SplittableNode,
     usize,
     usize,
-    &FeatureHistogram,
+    &[Bin],
     &[f64],
     Option<&HashSet<usize>>,
     Option<&Constraint>,
@@ -882,7 +1108,7 @@ type BestFeatureSplitFn = fn(
     MissingNodeTreatment,
     bool,
     bool,
-    &SplitInfoSlice,
+    &mut SplitInfo,
 );
 
 #[inline]
@@ -937,9 +1163,9 @@ fn populate_cat_bitsets(split_info: &mut SplitInfo, all_cats: &[(usize, u16)]) {
 #[allow(clippy::too_many_arguments)]
 fn best_feature_split_const_hess(
     node: &SplittableNode,
-    feat_idx: usize,
+    _feat_idx: usize,
     feature: usize,
-    hist_feat: &FeatureHistogram,
+    hist_bins: &[Bin],
     col_cuts: &[f64],
     cat_index: Option<&HashSet<usize>>,
     constraint: Option<&Constraint>,
@@ -947,23 +1173,19 @@ fn best_feature_split_const_hess(
     missing_node_treatment: MissingNodeTreatment,
     allow_missing_splits: bool,
     create_missing_branch: bool,
-    split_info_slice: &SplitInfoSlice,
+    split_info: &mut SplitInfo,
 ) {
-    let split_info = unsafe { split_info_slice.get_mut(feat_idx) };
     split_info.split_gain = -1.0;
     split_info.left_cats = None;
     split_info.left_cats_bins = None;
 
-    if hist_feat.data.is_empty() {
+    if hist_bins.is_empty() {
         return;
     }
 
-    // `col_cuts` has `n_value_bins` cut values followed by `f64::MAX`, while `hist_feat.data`
+    // `col_cuts` has `n_value_bins` cut values followed by `f64::MAX`, while `hist_bins`
     // has bin 0 (missing) followed by `1..=n_value_bins`.
-    let n_value_bins = col_cuts
-        .len()
-        .saturating_sub(1)
-        .min(hist_feat.data.len().saturating_sub(1));
+    let n_value_bins = col_cuts.len().saturating_sub(1).min(hist_bins.len().saturating_sub(1));
 
     let unbounded = node.lower_bound == f32::NEG_INFINITY && node.upper_bound == f32::INFINITY;
 
@@ -976,7 +1198,7 @@ fn best_feature_split_const_hess(
         if c_index.contains(&feature) {
             hist_vec = (0..n_value_bins)
                 .filter_map(|idx| {
-                    let bin = unsafe { &*hist_feat.data[idx + 1].get() };
+                    let bin = &hist_bins[idx + 1];
                     let cut_val = col_cuts[idx];
                     if bin.counts.iter().sum::<u32>() > 0 && !cut_val.is_nan() {
                         Some(((idx + 1) as u16, cut_val, bin))
@@ -995,14 +1217,13 @@ fn best_feature_split_const_hess(
         false
     };
 
-    let miss_bin = unsafe { hist_feat.data.get_unchecked(0).get().as_ref().unwrap() };
+    let miss_bin = &hist_bins[0];
     let miss_grad_sum: f32 = miss_bin.g_folded.iter().sum();
     let miss_coun_sum: usize = miss_bin.counts.iter().sum::<u32>() as usize;
 
     let mut node_grad_sum = [0.0; 5];
     let mut node_coun_sum = [0_usize; 5];
-    for bin in hist_feat.data[1..=n_value_bins].iter() {
-        let b = unsafe { &*bin.get() };
+    for b in hist_bins[1..=n_value_bins].iter() {
         for i in 0..5 {
             node_grad_sum[i] += b.g_folded[i];
             node_coun_sum[i] += b.counts[i] as usize;
@@ -1284,8 +1505,7 @@ fn best_feature_split_const_hess(
         let mut best_split_bin: u16 = 0;
         let mut found_split = false;
 
-        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
-            let b = unsafe { &*bin.get() };
+        for (idx, b) in hist_bins[1..=n_value_bins].iter().enumerate() {
             let cut_val = col_cuts[idx];
             let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
@@ -1440,8 +1660,7 @@ fn best_feature_split_const_hess(
         let mut best_missing_info = MissingInfo::Right;
         let mut found_split = false;
 
-        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
-            let b = unsafe { &*bin.get() };
+        for (idx, b) in hist_bins[1..=n_value_bins].iter().enumerate() {
             let cut_val = col_cuts[idx];
             let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
@@ -1627,8 +1846,7 @@ fn best_feature_split_const_hess(
         }
     } else {
         // ── Slow path: constraints or missing branches ──
-        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
-            let b = unsafe { &*bin.get() };
+        for (idx, b) in hist_bins[1..=n_value_bins].iter().enumerate() {
             let cut_val = col_cuts[idx];
             let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
@@ -1834,9 +2052,9 @@ fn best_feature_split_const_hess(
 #[allow(clippy::too_many_arguments)]
 fn best_feature_split_var_hess(
     node: &SplittableNode,
-    feat_idx: usize,
+    _feat_idx: usize,
     feature: usize,
-    hist_feat: &FeatureHistogram,
+    hist_bins: &[Bin],
     col_cuts: &[f64],
     cat_index: Option<&HashSet<usize>>,
     constraint: Option<&Constraint>,
@@ -1844,21 +2062,17 @@ fn best_feature_split_var_hess(
     missing_node_treatment: MissingNodeTreatment,
     allow_missing_splits: bool,
     create_missing_branch: bool,
-    split_info_slice: &SplitInfoSlice,
+    split_info: &mut SplitInfo,
 ) {
-    let split_info = unsafe { split_info_slice.get_mut(feat_idx) };
     split_info.split_gain = -1.0;
     split_info.left_cats = None;
     split_info.left_cats_bins = None;
 
-    if hist_feat.data.is_empty() {
+    if hist_bins.is_empty() {
         return;
     }
 
-    let n_value_bins = col_cuts
-        .len()
-        .saturating_sub(1)
-        .min(hist_feat.data.len().saturating_sub(1));
+    let n_value_bins = col_cuts.len().saturating_sub(1).min(hist_bins.len().saturating_sub(1));
 
     let unbounded = node.lower_bound == f32::NEG_INFINITY && node.upper_bound == f32::INFINITY;
 
@@ -1871,7 +2085,7 @@ fn best_feature_split_var_hess(
         if c_index.contains(&feature) {
             hist_vec = (0..n_value_bins)
                 .filter_map(|idx| {
-                    let bin = unsafe { &*hist_feat.data[idx + 1].get() };
+                    let bin = &hist_bins[idx + 1];
                     let cut_val = col_cuts[idx];
                     if bin.counts.iter().sum::<u32>() > 0 && !cut_val.is_nan() {
                         Some(((idx + 1) as u16, cut_val, bin))
@@ -1890,7 +2104,7 @@ fn best_feature_split_var_hess(
         false
     };
 
-    let miss_bin = unsafe { hist_feat.data.get_unchecked(0).get().as_ref().unwrap() };
+    let miss_bin = &hist_bins[0];
     let miss_grad_sum: f32 = miss_bin.g_folded.iter().sum();
     let miss_hess_sum: f32 = miss_bin.h_folded.iter().sum();
     let miss_coun_sum: usize = miss_bin.counts.iter().sum::<u32>() as usize;
@@ -1898,8 +2112,7 @@ fn best_feature_split_var_hess(
     let mut node_grad_sum = [0.0; 5];
     let mut node_hess_sum = [0.0; 5];
     let mut node_coun_sum = [0_usize; 5];
-    for bin in hist_feat.data[1..=n_value_bins].iter() {
-        let b = unsafe { &*bin.get() };
+    for b in hist_bins[1..=n_value_bins].iter() {
         for i in 0..5 {
             node_grad_sum[i] += b.g_folded[i];
             node_hess_sum[i] += b.h_folded[i];
@@ -2206,8 +2419,7 @@ fn best_feature_split_var_hess(
         let mut best_split_bin: u16 = 0;
         let mut found_split = false;
 
-        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
-            let b = unsafe { &*bin.get() };
+        for (idx, b) in hist_bins[1..=n_value_bins].iter().enumerate() {
             let cut_val = col_cuts[idx];
             let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
@@ -2382,8 +2594,7 @@ fn best_feature_split_var_hess(
         let mut best_missing_info = MissingInfo::Right;
         let mut found_split = false;
 
-        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
-            let b = unsafe { &*bin.get() };
+        for (idx, b) in hist_bins[1..=n_value_bins].iter().enumerate() {
             let cut_val = col_cuts[idx];
             let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
@@ -2585,8 +2796,7 @@ fn best_feature_split_var_hess(
         }
     } else {
         // ── Slow path: constraints or missing branches ──
-        for (idx, bin) in hist_feat.data[1..=n_value_bins].iter().enumerate() {
-            let b = unsafe { &*bin.get() };
+        for (idx, b) in hist_bins[1..=n_value_bins].iter().enumerate() {
             let cut_val = col_cuts[idx];
             let bin_num = (idx + 1) as u16;
             let b_coun_total: usize = b.counts.iter().map(|&c| c as usize).sum();
@@ -3282,11 +3492,11 @@ mod tests {
             .map(|_| NodeHistogramOwned::empty_from_cuts(&b.cuts, &col_index, is_const_hess, true))
             .collect();
 
-        let hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let mut hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
 
-        for i in 0..n_nodes_alloc {
+        for h_node in hist_tree.iter_mut().take(n_nodes_alloc) {
             update_histogram(
-                unsafe { hist_tree.get_unchecked(i) },
+                h_node,
                 0,
                 index.len(),
                 &bdata,
@@ -3329,7 +3539,7 @@ mod tests {
             &mut split_info_slice,
             None,
         );
-        let s = unsafe { split_info_slice.best_split_info() };
+        let s = split_info_slice.best_split_info();
         println!("{:?}", s);
 
         n.update_children(2, 1, 2, s);
@@ -3426,11 +3636,11 @@ mod tests {
             .map(|_| NodeHistogramOwned::empty_from_cuts(&b.cuts, &col_index, is_const_hess, true))
             .collect();
 
-        let hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let mut hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
 
-        for i in 0..n_nodes_alloc {
+        for h_node in hist_tree.iter_mut().take(n_nodes_alloc) {
             update_histogram(
-                unsafe { hist_tree.get_unchecked(i) },
+                h_node,
                 0,
                 index.len(),
                 &bdata,
@@ -3458,7 +3668,7 @@ mod tests {
             &mut split_info_slice,
             None,
         );
-        let s = unsafe { split_info_slice.best_split_info() };
+        let s = split_info_slice.best_split_info();
         println!("{:?}", s);
 
         n.update_children(2, 1, 2, s);
@@ -3515,11 +3725,11 @@ mod tests {
             .map(|_| NodeHistogramOwned::empty_from_cuts(&b.cuts, &col_index, is_const_hess, true))
             .collect();
 
-        let hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let mut hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
 
-        for i in 0..10 {
+        for h_node in hist_tree.iter_mut().take(10) {
             update_histogram(
-                unsafe { hist_tree.get_unchecked(i) },
+                h_node,
                 0,
                 index.len(),
                 &bdata,
@@ -3563,7 +3773,7 @@ mod tests {
             &mut split_info_slice,
             None,
         );
-        let s = unsafe { split_info_slice.best_split_info() };
+        let s = split_info_slice.best_split_info();
 
         n.update_children(1, 1, 2, s);
 
@@ -3617,11 +3827,11 @@ mod tests {
             .map(|_| NodeHistogramOwned::empty_from_cuts(&b.cuts, &col_index, is_const_hess, true))
             .collect();
 
-        let hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let mut hist_tree: Vec<NodeHistogram> = hist_tree_owned.iter_mut().map(NodeHistogram::from_owned).collect();
 
-        for i in 0..10 {
+        for h_node in hist_tree.iter_mut().take(10) {
             update_histogram(
-                unsafe { hist_tree.get_unchecked(i) },
+                h_node,
                 0,
                 index.len(),
                 &bdata,
@@ -3652,10 +3862,10 @@ mod tests {
 
         println!("split_info_slice:");
         for s_data in split_info_slice.data.iter() {
-            println!("{:?}", unsafe { s_data.get().as_ref().unwrap() });
+            println!("{:?}", s_data);
         }
 
-        let s = unsafe { split_info_slice.best_split_info() };
+        let s = split_info_slice.best_split_info();
 
         n.update_children(1, 1, 2, s);
 
@@ -3752,9 +3962,7 @@ mod tests {
             Some(&allowed_features),
         );
 
-        unsafe {
-            assert_eq!(split_info_slice.get_mut(1).split_gain, -1.0); // Feature 1 was disallowed
-        }
+        assert_eq!(split_info_slice.get_mut(1).split_gain, -1.0); // Feature 1 was disallowed
     }
 
     #[test]
@@ -3896,9 +4104,7 @@ mod tests {
             None,
         );
 
-        unsafe {
-            assert!(split_info_slice.get_mut(0).split_gain >= -1.0);
-        }
+        assert!(split_info_slice.get_mut(0).split_gain >= -1.0);
     }
 
     #[test]
@@ -4086,7 +4292,7 @@ mod tests {
                 NodeHistogramOwned::empty_from_cuts(&cuts, &col_index, false, false),
                 NodeHistogramOwned::empty_from_cuts(&cuts, &col_index, false, false),
             ];
-            let hist_tree = hist_tree_owned
+            let mut hist_tree = hist_tree_owned
                 .iter_mut()
                 .map(NodeHistogram::from_owned)
                 .collect::<Vec<_>>();
@@ -4112,7 +4318,7 @@ mod tests {
 
             // Populate root histogram
             update_histogram(
-                &hist_tree[0],
+                &mut hist_tree[0],
                 0,
                 n_total,
                 &data,
@@ -4170,7 +4376,7 @@ mod tests {
                 &mut grad,
                 None,
                 &pool,
-                &hist_tree,
+                &mut hist_tree,
                 0,
             );
         };
@@ -4239,7 +4445,7 @@ mod tests {
             NodeHistogramOwned::empty_from_cuts(&cuts, &col_index, true, false),
             NodeHistogramOwned::empty_from_cuts(&cuts, &col_index, true, false),
         ];
-        let hist_tree = hist_tree_owned
+        let mut hist_tree = hist_tree_owned
             .iter_mut()
             .map(NodeHistogram::from_owned)
             .collect::<Vec<_>>();
@@ -4262,7 +4468,7 @@ mod tests {
         let mut index = (0..n_total).collect::<Vec<_>>();
         let mut grad = vec![1.0; n_total];
         update_histogram(
-            &hist_tree[0],
+            &mut hist_tree[0],
             0,
             n_total,
             &data,
@@ -4320,7 +4526,7 @@ mod tests {
             &mut grad,
             None,
             &pool,
-            &hist_tree,
+            &mut hist_tree,
             0,
         );
 
@@ -4369,13 +4575,13 @@ mod tests {
 
         // 5. Categorical and Numerical Branch Split (Var Hess)
         let mut hist_tree_owned_var = [NodeHistogramOwned::empty_from_cuts(&cuts, &col_index, false, false)];
-        let hist_tree_var = hist_tree_owned_var
+        let mut hist_tree_var = hist_tree_owned_var
             .iter_mut()
             .map(NodeHistogram::from_owned)
             .collect::<Vec<_>>();
         let hess = vec![1.0; n_total];
         update_histogram(
-            &hist_tree_var[0],
+            &mut hist_tree_var[0],
             0,
             n_total,
             &data,

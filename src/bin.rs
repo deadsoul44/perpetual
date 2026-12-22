@@ -52,6 +52,28 @@ impl Bin {
         self.counts = [0; 5];
     }
 
+    /// Safe reference-based bin subtraction: `update_bin = root_bin - child_bin`.
+    #[inline]
+    pub fn from_parent_child_ref(root_bin: &Bin, child_bin: &Bin, update_bin: &mut Bin) {
+        for j in 0..5 {
+            update_bin.g_folded[j] = root_bin.g_folded[j] - child_bin.g_folded[j];
+            update_bin.h_folded[j] = root_bin.h_folded[j] - child_bin.h_folded[j];
+            update_bin.counts[j] = root_bin.counts[j].wrapping_sub(child_bin.counts[j]);
+        }
+    }
+
+    /// Safe reference-based ternary bin subtraction: `update_bin = root_bin - first_bin - second_bin`.
+    #[inline]
+    pub fn from_parent_two_children_ref(root_bin: &Bin, first_bin: &Bin, second_bin: &Bin, update_bin: &mut Bin) {
+        for j in 0..5 {
+            update_bin.g_folded[j] = root_bin.g_folded[j] - first_bin.g_folded[j] - second_bin.g_folded[j];
+            update_bin.h_folded[j] = root_bin.h_folded[j] - first_bin.h_folded[j] - second_bin.h_folded[j];
+            update_bin.counts[j] = root_bin.counts[j]
+                .wrapping_sub(first_bin.counts[j])
+                .wrapping_sub(second_bin.counts[j]);
+        }
+    }
+
     /// # Safety
     /// Updates a `Bin` by subtracting the values of another `Bin` from a parent `Bin`.
     #[inline]

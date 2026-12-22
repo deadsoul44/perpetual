@@ -208,9 +208,12 @@ impl Tree {
     #[inline(always)]
     pub(crate) fn predict_row(&self, data: &Matrix<f64>, row: usize, missing: &f64) -> f64 {
         let nodes = self.nodes.as_slice();
+        if nodes.is_empty() {
+            return 0.0;
+        }
         let mut node_idx = 0;
         loop {
-            let node = unsafe { nodes.get_unchecked(node_idx) };
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 return node.weight_value as f64;
             } else {
@@ -339,9 +342,12 @@ impl Tree {
     #[inline(always)]
     pub(crate) fn predict_row_columnar(&self, data: &ColumnarMatrix<f64>, row: usize, missing: &f64) -> f64 {
         let nodes = self.nodes.as_slice();
+        if nodes.is_empty() {
+            return 0.0;
+        }
         let mut node_idx = 0;
         loop {
-            let node = unsafe { nodes.get_unchecked(node_idx) };
+            let node = &nodes[node_idx];
             if node.is_leaf {
                 return node.weight_value as f64;
             } else {

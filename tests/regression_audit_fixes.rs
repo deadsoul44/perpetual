@@ -1,5 +1,6 @@
 //! Comprehensive regression test suite verifying all audit fixes and optimizations
 //! (excluding C3 per scope).
+#![forbid(unsafe_code)]
 
 use perpetual::PerpetualBooster;
 use perpetual::booster::config::{BoosterIO, CalibrationMethod, ContributionsMethod, MissingNodeTreatment};
@@ -805,4 +806,191 @@ fn test_dr1_drift_sample_size_invariance_and_bounds() {
     let dumped = booster.json_dump().unwrap();
     let loaded = PerpetualBooster::from_json(&dumped).unwrap();
     assert_eq!(booster.predict(&mat, false), loaded.predict(&mat, false));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #99: Soundness of public `histogram`, `splitter`, `tree`, and `utils` APIs
+// under `#![forbid(unsafe_code)]`
+// ---------------------------------------------------------------------------
+#[test]
+fn test_issue_99_soundness_bounds_and_disjoint_concurrency() {
+    use perpetual::data::JaggedMatrix;
+    use perpetual::histogram::{NodeHistogram, NodeHistogramOwned, update_histogram};
+    use perpetual::node::{NodeType, SplittableNode};
+    use perpetual::splitter::{MissingImputerSplitter, MissingInfo, NodeInfo, SplitInfo, SplitInfoSlice, Splitter};
+    use perpetual::tree::Tree;
+    use perpetual::utils::pivot_on_split;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+    // 1. Exact Issue #99 Reproducer 1: `update_histogram` with short `grad` slice must panic safely
+    let res_short_grad = catch_unwind(AssertUnwindSafe(|| {
+        let mut owned = NodeHistogramOwned::empty(4, 1, true, false);
+        let mut hist = NodeHistogram::from_owned(&mut owned);
+        let values: Vec<u16> = vec![1; 200];
+        let data = Matrix::new(&values, 200, 1);
+        let index: Vec<usize> = (0..200).collect();
+        let grad: Vec<f32> = Vec::new();
+        update_histogram(&mut hist, 0, 200, &data, &grad, None, &index, &[0], &pool, false);
+    }));
+    assert!(res_short_grad.is_err(), "Short grad slice must panic safely");
+
+    // 2. `update_histogram` with out-of-range bin ID (>= n_bins) must panic safely
+    let res_bad_bin = catch_unwind(AssertUnwindSafe(|| {
+        let mut owned = NodeHistogramOwned::empty(4, 1, true, false); // 6 bins (0..6)
+        let mut hist = NodeHistogram::from_owned(&mut owned);
+        let values: Vec<u16> = vec![99; 20];
+        let data = Matrix::new(&values, 20, 1);
+        let index: Vec<usize> = (0..20).collect();
+        let grad: Vec<f32> = vec![1.0; 20];
+        update_histogram(&mut hist, 0, 20, &data, &grad, None, &index, &[0], &pool, false);
+    }));
+    assert!(res_bad_bin.is_err(), "Out-of-bounds bin ID must panic safely");
+
+    // 3. `MissingImputerSplitter::handle_split_info` with short `grad` slice must panic safely
+    let res_splitter_short_grad = catch_unwind(AssertUnwindSafe(|| {
+        let cuts = JaggedMatrix::from_vecs(&[vec![1.5, 2.5, f64::MAX]]);
+        let mut owned = [
+            NodeHistogramOwned::empty_from_cuts(&cuts, &[0], true, false),
+            NodeHistogramOwned::empty_from_cuts(&cuts, &[0], true, false),
+            NodeHistogramOwned::empty_from_cuts(&cuts, &[0], true, false),
+        ];
+        let mut hist_tree: Vec<NodeHistogram> = owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let values: Vec<u16> = (0..40).map(|i| if i % 2 == 0 { 1 } else { 2 }).collect();
+        let data = Matrix::new(&values, 40, 1);
+        let mut index: Vec<usize> = (0..40).collect();
+        let mut grad: Vec<f32> = vec![1.0; 5]; // shorter than row indices 0..40
+        let splitter = MissingImputerSplitter::new(0.3, true, ConstraintMap::new(), None);
+        let mut node = SplittableNode::new(
+            0,
+            0.0,
+            0.0,
+            0.0,
+            40.0,
+            40,
+            0,
+            0,
+            40,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            NodeType::Root,
+            None,
+            [0.0; 5],
+        );
+        let mut split_info = SplitInfo {
+            split_gain: 5.0,
+            split_feature: 0,
+            split_value: 1.5,
+            split_bin: 2,
+            left_node: NodeInfo::default(),
+            right_node: NodeInfo::default(),
+            missing_node: MissingInfo::Left,
+            generalization: Some(1.1),
+            left_cats: None,
+            left_cats_bins: None,
+        };
+        splitter.handle_split_info(
+            &mut split_info,
+            &1,
+            &mut node,
+            &mut index,
+            &[0],
+            &cuts,
+            &data,
+            &mut grad,
+            None,
+            &pool,
+            &mut hist_tree,
+            0,
+        );
+    }));
+    assert!(
+        res_splitter_short_grad.is_err(),
+        "MissingImputerSplitter::handle_split_info with short grad must panic safely"
+    );
+
+    // 4. `Tree::fit` with short `grad` slice must panic safely
+    let res_tree_short_grad = catch_unwind(AssertUnwindSafe(|| {
+        let cuts = JaggedMatrix::from_vecs(&[vec![1.5, 2.5, f64::MAX]]);
+        let mut owned = [
+            NodeHistogramOwned::empty_from_cuts(&cuts, &[0], true, false),
+            NodeHistogramOwned::empty_from_cuts(&cuts, &[0], true, false),
+            NodeHistogramOwned::empty_from_cuts(&cuts, &[0], true, false),
+        ];
+        let mut hist_tree: Vec<NodeHistogram> = owned.iter_mut().map(NodeHistogram::from_owned).collect();
+        let values: Vec<u16> = vec![1; 30];
+        let data = Matrix::new(&values, 30, 1);
+        let index: Vec<usize> = (0..30).collect();
+        let mut grad: Vec<f32> = Vec::new(); // empty!
+        let splitter = MissingImputerSplitter::new(0.3, true, ConstraintMap::new(), None);
+        let mut sis_vec = vec![SplitInfo::default()];
+        let mut sis = SplitInfoSlice::new(&mut sis_vec);
+        let y = vec![0.0; 30];
+        let yhat = vec![0.0; 30];
+        let loss = vec![0.0f32; 30];
+        let mut loss_decr = vec![0.0f32; 30];
+        let mut tree = Tree::new();
+        tree.fit(
+            &Objective::SquaredLoss,
+            &data,
+            index,
+            &[0],
+            &mut grad,
+            None,
+            &splitter,
+            &pool,
+            None,
+            &loss,
+            &y,
+            &yhat,
+            None,
+            None,
+            true,
+            &mut hist_tree,
+            None,
+            &mut sis,
+            3,
+            false,
+            &cuts,
+            0,
+            &mut loss_decr,
+        );
+    }));
+    assert!(
+        res_tree_short_grad.is_err(),
+        "Tree::fit with short grad must panic safely"
+    );
+
+    // 5. `pivot_on_split` with out-of-bounds row index must panic safely
+    let res_pivot_oob = catch_unwind(AssertUnwindSafe(|| {
+        let mut idx = vec![0usize, 500];
+        let mut g = vec![0.0f32; 2];
+        let mut h = vec![1.0f32; 2];
+        let feat = vec![1u16; 4];
+        let _ = pivot_on_split(0, 2, &mut idx, &mut g, &mut h, &feat, 1, false, &[]);
+    }));
+    assert!(res_pivot_oob.is_err(), "pivot_on_split OOB index must panic safely");
+
+    // 6. Empty `Tree::new().predict` is safe and returns zeros
+    let empty_tree = Tree::new();
+    let fmat = Matrix::new(&[1.0, 2.0, 3.0, 4.0], 4, 1);
+    assert_eq!(empty_tree.predict(&fmat, false, &f64::NAN), vec![0.0; 4]);
+
+    // 7. Disjoint `&mut [NodeHistogram]` slices can still be updated concurrently across threads safely
+    let mut owned8: Vec<NodeHistogramOwned> = (0..8).map(|_| NodeHistogramOwned::empty(4, 1, true, false)).collect();
+    let mut tree8: Vec<NodeHistogram> = owned8.iter_mut().map(NodeHistogram::from_owned).collect();
+    for b in tree8[0].data[0].data.iter_mut() {
+        b.counts = [10; 5];
+    }
+    for b in tree8[4].data[0].data.iter_mut() {
+        b.counts = [20; 5];
+    }
+    let (left_half, right_half) = tree8.split_at_mut(4);
+    std::thread::scope(|s| {
+        s.spawn(|| NodeHistogram::from_parent_two_children(left_half, 0, 1, 2, 3));
+        s.spawn(|| NodeHistogram::from_parent_two_children(right_half, 0, 1, 2, 3));
+    });
+    assert_eq!(tree8[3].data[0].data[0].counts, [10; 5]);
+    assert_eq!(tree8[7].data[0].data[0].counts, [20; 5]);
 }

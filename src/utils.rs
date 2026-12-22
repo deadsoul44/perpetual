@@ -464,19 +464,13 @@ pub fn pivot_on_split(
 
     // Fast path: non-categorical numerical partition
     if left_cats.is_empty() {
-        let mut lo = 0usize;
-        let mut hi = length;
-        while lo < hi {
-            let val = unsafe { *feature.get_unchecked(*index.get_unchecked(lo)) };
-            let goes_right = if val == 0 { missing_right } else { val >= split_value };
-            if goes_right {
-                hi -= 1;
-                index.swap(lo, hi);
-            } else {
-                lo += 1;
-            }
-        }
-        return lo;
+        let max_row = index.iter().copied().fold(0usize, usize::max);
+        assert!(
+            max_row < feature.len(),
+            "row index {max_row} is out of bounds for feature slice of length {}",
+            feature.len()
+        );
+        return unsafe { pivot_numerical_unchecked(index, feature, split_value, missing_right) };
     }
 
     // Slow path: categorical splits
@@ -509,6 +503,86 @@ pub fn pivot_on_split(
     }
 }
 
+#[inline(always)]
+unsafe fn pivot_numerical_unchecked(
+    index: &mut [usize],
+    feature: &[u16],
+    split_value: u16,
+    missing_right: bool,
+) -> usize {
+    let mut lo = 0usize;
+    let mut hi = index.len();
+    while lo < hi {
+        let val = unsafe { *feature.get_unchecked(*index.get_unchecked(lo)) };
+        let goes_right = if val == 0 { missing_right } else { val >= split_value };
+        if goes_right {
+            hi -= 1;
+            index.swap(lo, hi);
+        } else {
+            lo += 1;
+        }
+    }
+    lo
+}
+
+/// Internal trusted counterpart of [`pivot_on_split`] where all indices in `idx[start..stop]`
+/// are already guaranteed `< feature.len()` and `start <= stop <= idx.len()`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn pivot_on_split_unchecked(
+    start: usize,
+    stop: usize,
+    idx: &mut [usize],
+    _grad: &mut [f32],
+    _hess: &mut [f32],
+    feature: &[u16],
+    split_value: u16,
+    missing_right: bool,
+    left_cats: &[u8],
+) -> usize {
+    if left_cats.is_empty() {
+        let index = unsafe { idx.get_unchecked_mut(start..stop) };
+        if index.is_empty() {
+            return 0;
+        }
+        return unsafe { pivot_numerical_unchecked(index, feature, split_value, missing_right) };
+    }
+    pivot_on_split(
+        start,
+        stop,
+        idx,
+        _grad,
+        _hess,
+        feature,
+        split_value,
+        missing_right,
+        left_cats,
+    )
+}
+
+/// Internal trusted counterpart of [`pivot_on_split_const_hess`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn pivot_on_split_const_hess_unchecked(
+    start: usize,
+    stop: usize,
+    idx: &mut [usize],
+    _grad: &mut [f32],
+    feature: &[u16],
+    split_value: u16,
+    missing_right: bool,
+    left_cats: &[u8],
+) -> usize {
+    if left_cats.is_empty() {
+        let index = unsafe { idx.get_unchecked_mut(start..stop) };
+        if index.is_empty() {
+            return 0;
+        }
+        return unsafe { pivot_numerical_unchecked(index, feature, split_value, missing_right) };
+    }
+    pivot_on_split_const_hess(start, stop, idx, _grad, feature, split_value, missing_right, left_cats)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn pivot_on_split_const_hess(
@@ -530,19 +604,13 @@ pub fn pivot_on_split_const_hess(
 
     // Fast path: non-categorical numerical partition
     if left_cats.is_empty() {
-        let mut lo = 0usize;
-        let mut hi = length;
-        while lo < hi {
-            let val = unsafe { *feature.get_unchecked(*index.get_unchecked(lo)) };
-            let goes_right = if val == 0 { missing_right } else { val >= split_value };
-            if goes_right {
-                hi -= 1;
-                index.swap(lo, hi);
-            } else {
-                lo += 1;
-            }
-        }
-        return lo;
+        let max_row = index.iter().copied().fold(0usize, usize::max);
+        assert!(
+            max_row < feature.len(),
+            "row index {max_row} is out of bounds for feature slice of length {}",
+            feature.len()
+        );
+        return unsafe { pivot_numerical_unchecked(index, feature, split_value, missing_right) };
     }
 
     // Slow path: categorical splits

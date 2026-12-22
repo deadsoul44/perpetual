@@ -29,12 +29,15 @@ use std::time::Instant;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 
 pub(crate) fn get_available_memory() -> f32 {
-    let sys = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()));
     #[allow(unused_mut)]
-    let mut mem_avail = match sys.cgroup_limits() {
-        Some(limits) => limits.free_memory as f32,
-        None => sys.available_memory() as f32,
-    };
+    let mut mem_avail =
+        match System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything())) {
+            Ok(sys) => match sys.cgroup_limits() {
+                Some(limits) => limits.free_memory as f32,
+                None => sys.available_memory() as f32,
+            },
+            Err(_) => 4.0 * 1e9_f32,
+        };
 
     #[cfg(target_os = "linux")]
     {
@@ -800,31 +803,36 @@ impl PerpetualBooster {
             let mut tree = Tree::new();
             // Reset index buffer to original ordering for this iteration
             index_buf.copy_from_slice(&data.index);
-            tree.fit(
-                objective_fn,
-                &bdata,
-                index_buf,
-                col_index_fit,
-                &mut grad,
-                hess.as_deref_mut(),
-                splitter,
-                &pool,
-                tld,
-                &loss,
-                y,
-                &yhat,
-                sample_weight,
-                group,
-                is_const_hess,
-                &mut hist_tree,
-                self.cfg.categorical_features.as_ref(),
-                &mut split_info_slice,
-                n_nodes_alloc,
-                self.cfg.save_node_stats,
-                &binned_data.cuts,
-                self.cfg.seed,
-                &mut loss_decr_buf,
-            );
+            // SAFETY: `bdata`, `index_buf`, `grad`, `hess`, `loss`, `loss_decr_buf`,
+            // `hist_tree`, and `split_info_slice` were all constructed above with matching
+            // row/column/bin capacities.
+            unsafe {
+                tree.fit_unchecked(
+                    objective_fn,
+                    &bdata,
+                    index_buf,
+                    col_index_fit,
+                    &mut grad,
+                    hess.as_deref_mut(),
+                    splitter,
+                    &pool,
+                    tld,
+                    &loss,
+                    y,
+                    &yhat,
+                    sample_weight,
+                    group,
+                    is_const_hess,
+                    &mut hist_tree,
+                    self.cfg.categorical_features.as_ref(),
+                    &mut split_info_slice,
+                    n_nodes_alloc,
+                    self.cfg.save_node_stats,
+                    &binned_data.cuts,
+                    self.cfg.seed,
+                    &mut loss_decr_buf,
+                );
+            }
             self.update_predictions_inplace(&mut yhat, &tree, data);
             // Reclaim index buffer from tree for reuse
             index_buf = std::mem::take(&mut tree.train_index);
@@ -1165,31 +1173,36 @@ impl PerpetualBooster {
             let mut tree = Tree::new();
             // Reset index buffer to original ordering for this iteration
             index_buf.copy_from_slice(&data.index);
-            tree.fit(
-                objective_fn,
-                &bdata,
-                index_buf,
-                col_index_fit,
-                &mut grad,
-                hess.as_deref_mut(),
-                splitter,
-                &pool,
-                tld,
-                &loss,
-                y,
-                &yhat,
-                sample_weight,
-                group,
-                is_const_hess,
-                &mut hist_tree,
-                self.cfg.categorical_features.as_ref(),
-                &mut split_info_slice,
-                n_nodes_alloc,
-                self.cfg.save_node_stats,
-                &binned_data.cuts,
-                self.cfg.seed,
-                &mut loss_decr_buf,
-            );
+            // SAFETY: `bdata`, `index_buf`, `grad`, `hess`, `loss`, `loss_decr_buf`,
+            // `hist_tree`, and `split_info_slice` were all constructed above with matching
+            // row/column/bin capacities.
+            unsafe {
+                tree.fit_unchecked(
+                    objective_fn,
+                    &bdata,
+                    index_buf,
+                    col_index_fit,
+                    &mut grad,
+                    hess.as_deref_mut(),
+                    splitter,
+                    &pool,
+                    tld,
+                    &loss,
+                    y,
+                    &yhat,
+                    sample_weight,
+                    group,
+                    is_const_hess,
+                    &mut hist_tree,
+                    self.cfg.categorical_features.as_ref(),
+                    &mut split_info_slice,
+                    n_nodes_alloc,
+                    self.cfg.save_node_stats,
+                    &binned_data.cuts,
+                    self.cfg.seed,
+                    &mut loss_decr_buf,
+                );
+            }
 
             self.update_predictions_inplace_columnar(&mut yhat, &tree, data);
             // Reclaim index buffer from tree for reuse
