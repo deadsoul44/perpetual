@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>perpetual.uplift &mdash; Perpetual 2.6.2 documentation</title>
+  <title>perpetual.uplift &mdash; Perpetual 2.7.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=9cdd1368" />
@@ -13,7 +13,7 @@
   
       <script src="../../_static/jquery.js?v=5d32c60e"></script>
       <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../../_static/documentation_options.js?v=3db9c557"></script>
+      <script src="../../_static/documentation_options.js?v=dfec817d"></script>
       <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -55,7 +55,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../../tutorials/index.html">Tutorials</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../architecture.html">Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blog/index.html">Blog</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../case_studies.html">Blog &amp; Case Studies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../parameters_tuning.html">Parameters Tuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../faq.html">Frequently Asked Questions</a></li>
 </ul>
@@ -364,7 +363,17 @@
 <a class="viewcode-back" href="../../api.html#perpetual.uplift.UpliftBooster.to_json">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">to_json</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Serialize model to JSON string."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">booster</span><span class="o">.</span><span class="n">json_dump</span><span class="p">()</span></div>
+        <span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+
+        <span class="n">data</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">booster</span><span class="o">.</span><span class="n">json_dump</span><span class="p">())</span>
+        <span class="n">data</span><span class="p">[</span><span class="s2">"_py_metadata"</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
+            <span class="s2">"feature_names_in_"</span><span class="p">:</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"feature_names_in_"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+            <span class="s2">"n_features_"</span><span class="p">:</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"n_features_"</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span>
+            <span class="s2">"cat_mapping"</span><span class="p">:</span> <span class="p">{</span>
+                <span class="n">k</span><span class="p">:</span> <span class="nb">list</span><span class="p">(</span><span class="n">v</span><span class="p">)</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"cat_mapping"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+            <span class="p">},</span>
+        <span class="p">}</span>
+        <span class="k">return</span> <span class="n">json</span><span class="o">.</span><span class="n">dumps</span><span class="p">(</span><span class="n">data</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="UpliftBooster.from_json">
@@ -372,14 +381,20 @@
     <span class="nd">@classmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">from_json</span><span class="p">(</span><span class="bp">cls</span><span class="p">,</span> <span class="n">json_str</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"UpliftBooster"</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Deserialize model from JSON string."""</span>
+        <span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+
         <span class="n">obj</span> <span class="o">=</span> <span class="bp">cls</span><span class="o">.</span><span class="fm">__new__</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span>
         <span class="n">obj</span><span class="o">.</span><span class="n">booster</span> <span class="o">=</span> <span class="n">CrateUpliftBooster</span><span class="o">.</span><span class="n">from_json</span><span class="p">(</span><span class="n">json_str</span><span class="p">)</span>
-        <span class="n">obj</span><span class="o">.</span><span class="n">outcome_budget</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">obj</span><span class="o">.</span><span class="n">propensity_budget</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">obj</span><span class="o">.</span><span class="n">effect_budget</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">obj</span><span class="o">.</span><span class="n">feature_names_in_</span> <span class="o">=</span> <span class="kc">None</span>
-        <span class="n">obj</span><span class="o">.</span><span class="n">n_features_</span> <span class="o">=</span> <span class="mi">0</span>
-        <span class="n">obj</span><span class="o">.</span><span class="n">cat_mapping</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">raw</span> <span class="o">=</span> <span class="n">json</span><span class="o">.</span><span class="n">loads</span><span class="p">(</span><span class="n">json_str</span><span class="p">)</span>
+        <span class="n">meta</span> <span class="o">=</span> <span class="n">raw</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"_py_metadata"</span><span class="p">,</span> <span class="p">{})</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">outcome_budget</span> <span class="o">=</span> <span class="n">raw</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"outcome_model"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"cfg"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"budget"</span><span class="p">)</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">propensity_budget</span> <span class="o">=</span> <span class="p">(</span>
+            <span class="n">raw</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"propensity_model"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"cfg"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"budget"</span><span class="p">)</span>
+        <span class="p">)</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">effect_budget</span> <span class="o">=</span> <span class="n">raw</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"effect_model"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"cfg"</span><span class="p">,</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"budget"</span><span class="p">)</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">feature_names_in_</span> <span class="o">=</span> <span class="n">meta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"feature_names_in_"</span><span class="p">)</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">n_features_</span> <span class="o">=</span> <span class="n">meta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"n_features_"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+        <span class="n">obj</span><span class="o">.</span><span class="n">cat_mapping</span> <span class="o">=</span> <span class="n">meta</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"cat_mapping"</span><span class="p">,</span> <span class="p">{})</span>
         <span class="k">return</span> <span class="n">obj</span></div>
 </div>
 

@@ -125,7 +125,6 @@ Featured Blog Posts & Case Studies
    tutorials/index
    architecture
    Blog <blog/index>
-   case_studies
    parameters_tuning
    faq
 

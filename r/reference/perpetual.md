@@ -28,6 +28,7 @@ perpetual(
   seed = NULL,
   calibration_method = NULL,
   save_node_stats = NULL,
+  categorical_features = NULL,
   ...
 )
 ```
@@ -120,6 +121,13 @@ perpetual(
 
   Boolean. Whether to save node statistics (required for some
   calibration methods and importance types).
+
+- categorical_features:
+
+  Optional integer vector (0-based or 1-based via
+  \`categorical_features\`) or column names of categorical features.
+  Factor/character columns in a \`data.frame\` are detected
+  automatically.
 
 - ...:
 

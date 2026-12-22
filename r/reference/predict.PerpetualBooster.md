@@ -6,13 +6,7 @@ Predict using a PerpetualBooster model
 
 ``` r
 # S3 method for class 'PerpetualBooster'
-predict(
-  object,
-  newdata,
-  type = c("class", "prob", "raw", "contribution", "interval"),
-  method = "average",
-  ...
-)
+predict(object, newdata, type = NULL, method = "average", ...)
 ```
 
 ## Arguments
@@ -28,7 +22,8 @@ predict(
 - type:
 
   Type of prediction: "class", "prob", "raw", "contribution", or
-  "interval".
+  "interval". Defaults to "class" for classification models and "raw"
+  for regression/ranking models.
 
 - method:
 

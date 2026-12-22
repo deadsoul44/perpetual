@@ -137,4 +137,4 @@ Finding the right balance between fitting the data and avoiding overfitting is a
 * **Later Boosting Rounds**: Generalization control becomes increasingly important as boosting progresses. Trees naturally become shallower as less generalizable signal remains in the residuals.
 * **Automatic Early Stopping**: If the algorithm encounters a very simple tree (a single split) with poor generalization (:math:`< 1.0`) three times, it automatically halts the boosting process.
 
-For more details on configuring the ``budget`` and related parameters, please refer to :doc:`parameters_tuning`, :doc:`blog/how_perpetual_works`, and :doc:`case_studies`.
+For more details on configuring the ``budget`` and related parameters, please refer to :doc:`parameters_tuning`, :doc:`blog/how_perpetual_works`, and :doc:`blog/index`.

@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>perpetual.causal_metrics &mdash; Perpetual 2.6.2 documentation</title>
+  <title>perpetual.causal_metrics &mdash; Perpetual 2.7.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=9cdd1368" />
@@ -13,7 +13,7 @@
   
       <script src="../../_static/jquery.js?v=5d32c60e"></script>
       <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../../_static/documentation_options.js?v=3db9c557"></script>
+      <script src="../../_static/documentation_options.js?v=dfec817d"></script>
       <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -55,7 +55,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../../tutorials/index.html">Tutorials</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../architecture.html">Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blog/index.html">Blog</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../case_studies.html">Blog &amp; Case Studies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../parameters_tuning.html">Parameters Tuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../faq.html">Frequently Asked Questions</a></li>
 </ul>
@@ -111,13 +110,68 @@
     <span class="n">uplift_score</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span>
     <span class="n">sample_weight</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">Optional</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">]]:</span>
-<span class="w">    </span><span class="sd">"""Sort arrays by descending uplift score."""</span>
-    <span class="n">order</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">argsort</span><span class="p">(</span><span class="o">-</span><span class="n">uplift_score</span><span class="p">)</span>
-    <span class="n">y_s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">y</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span>
-    <span class="n">w_s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">w</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span>
-    <span class="n">u_s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">uplift_score</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span>
-    <span class="n">sw_s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">sample_weight</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span> <span class="k">if</span> <span class="n">sample_weight</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+<span class="w">    </span><span class="sd">"""Sort arrays deterministically by descending uplift score."""</span>
+    <span class="n">u_arr</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">uplift_score</span><span class="p">)</span>
+    <span class="n">order</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">argsort</span><span class="p">(</span><span class="o">-</span><span class="n">u_arr</span><span class="p">,</span> <span class="n">kind</span><span class="o">=</span><span class="s2">"mergesort"</span><span class="p">)</span>
+    <span class="n">y_s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">y</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span>
+    <span class="n">w_s</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">w</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span>
+    <span class="n">u_s</span> <span class="o">=</span> <span class="n">u_arr</span><span class="p">[</span><span class="n">order</span><span class="p">]</span>
+    <span class="n">sw_s</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">np</span><span class="o">.</span><span class="n">asarray</span><span class="p">(</span><span class="n">sample_weight</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)[</span><span class="n">order</span><span class="p">]</span>
+        <span class="k">if</span> <span class="n">sample_weight</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+        <span class="k">else</span> <span class="kc">None</span>
+    <span class="p">)</span>
     <span class="k">return</span> <span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">u_s</span><span class="p">,</span> <span class="n">sw_s</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_tie_averaged_cumsums</span><span class="p">(</span>
+    <span class="n">y_s</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">w_s</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">u_s</span><span class="p">:</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Compute cumulative treated/control counts and outcomes averaged over tied uplift blocks.</span>
+
+<span class="sd">    When all ``u_s`` are distinct, this is identical to ``np.cumsum``. When ties occur</span>
+<span class="sd">    (e.g. tree leaf predictions or constant uplift scores), interpolating linearly across</span>
+<span class="sd">    each tied block computes the exact expectation over uniform tie-breaking, making all</span>
+<span class="sd">    uplift/Qini metrics invariant to input sample order.</span>
+<span class="sd">    """</span>
+    <span class="n">n</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">y_s</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">n</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="n">empty</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">empty</span><span class="p">,</span> <span class="n">empty</span><span class="p">,</span> <span class="n">empty</span><span class="p">,</span> <span class="n">empty</span>
+
+    <span class="n">n_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">w_s</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span>
+    <span class="n">n_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span>
+    <span class="n">y_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">y_s</span> <span class="o">*</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span>
+    <span class="n">y_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">y_s</span> <span class="o">*</span> <span class="p">(</span><span class="mf">1.0</span> <span class="o">-</span> <span class="n">w_s</span><span class="p">),</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span>
+
+    <span class="n">diffs</span> <span class="o">=</span> <span class="n">u_s</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span> <span class="o">!=</span> <span class="n">u_s</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">np</span><span class="o">.</span><span class="n">all</span><span class="p">(</span><span class="n">diffs</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">n_treat</span><span class="p">,</span> <span class="n">n_control</span><span class="p">,</span> <span class="n">y_treat</span><span class="p">,</span> <span class="n">y_control</span>
+
+    <span class="n">boundaries</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">concatenate</span><span class="p">(([</span><span class="mi">0</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">flatnonzero</span><span class="p">(</span><span class="n">diffs</span><span class="p">)</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="p">[</span><span class="n">n</span><span class="p">]))</span>
+    <span class="k">for</span> <span class="n">b_idx</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">boundaries</span><span class="p">)</span> <span class="o">-</span> <span class="mi">1</span><span class="p">):</span>
+        <span class="n">start</span> <span class="o">=</span> <span class="n">boundaries</span><span class="p">[</span><span class="n">b_idx</span><span class="p">]</span>
+        <span class="n">end</span> <span class="o">=</span> <span class="n">boundaries</span><span class="p">[</span><span class="n">b_idx</span> <span class="o">+</span> <span class="mi">1</span><span class="p">]</span>
+        <span class="n">m</span> <span class="o">=</span> <span class="n">end</span> <span class="o">-</span> <span class="n">start</span>
+        <span class="k">if</span> <span class="n">m</span> <span class="o">&lt;=</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">continue</span>
+        <span class="n">prev_nt</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="k">if</span> <span class="n">start</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">n_treat</span><span class="p">[</span><span class="n">start</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+        <span class="n">prev_nc</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="k">if</span> <span class="n">start</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">n_control</span><span class="p">[</span><span class="n">start</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+        <span class="n">prev_yt</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="k">if</span> <span class="n">start</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">y_treat</span><span class="p">[</span><span class="n">start</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+        <span class="n">prev_yc</span> <span class="o">=</span> <span class="mf">0.0</span> <span class="k">if</span> <span class="n">start</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">y_control</span><span class="p">[</span><span class="n">start</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
+
+        <span class="n">d_nt</span> <span class="o">=</span> <span class="n">n_treat</span><span class="p">[</span><span class="n">end</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="n">prev_nt</span>
+        <span class="n">d_nc</span> <span class="o">=</span> <span class="n">n_control</span><span class="p">[</span><span class="n">end</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="n">prev_nc</span>
+        <span class="n">d_yt</span> <span class="o">=</span> <span class="n">y_treat</span><span class="p">[</span><span class="n">end</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="n">prev_yt</span>
+        <span class="n">d_yc</span> <span class="o">=</span> <span class="n">y_control</span><span class="p">[</span><span class="n">end</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="n">prev_yc</span>
+
+        <span class="n">steps</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">m</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span> <span class="o">/</span> <span class="nb">float</span><span class="p">(</span><span class="n">m</span><span class="p">)</span>
+        <span class="n">n_treat</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="n">prev_nt</span> <span class="o">+</span> <span class="n">steps</span> <span class="o">*</span> <span class="n">d_nt</span>
+        <span class="n">n_control</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="n">prev_nc</span> <span class="o">+</span> <span class="n">steps</span> <span class="o">*</span> <span class="n">d_nc</span>
+        <span class="n">y_treat</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="n">prev_yt</span> <span class="o">+</span> <span class="n">steps</span> <span class="o">*</span> <span class="n">d_yt</span>
+        <span class="n">y_control</span><span class="p">[</span><span class="n">start</span><span class="p">:</span><span class="n">end</span><span class="p">]</span> <span class="o">=</span> <span class="n">prev_yc</span> <span class="o">+</span> <span class="n">steps</span> <span class="o">*</span> <span class="n">d_yc</span>
+
+    <span class="k">return</span> <span class="n">n_treat</span><span class="p">,</span> <span class="n">n_control</span><span class="p">,</span> <span class="n">y_treat</span><span class="p">,</span> <span class="n">y_control</span>
 
 
 <span class="c1"># ---------------------------------------------------------------------------</span>
@@ -134,10 +188,10 @@
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">ndarray</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""Compute the cumulative gain (uplift) curve.</span>
 
-<span class="sd">    Samples are sorted by ``uplift_score`` in descending order.  At each</span>
-<span class="sd">    fraction of the population the observed uplift (difference in conversion</span>
-<span class="sd">    rates between treated and control) multiplied by the fraction of the</span>
-<span class="sd">    population seen so far is computed.</span>
+<span class="sd">    Samples are sorted by ``uplift_score`` in descending order (averaging over</span>
+<span class="sd">    ties). At each fraction of the population the observed uplift (difference</span>
+<span class="sd">    in conversion rates between treated and control) multiplied by the fraction</span>
+<span class="sd">    of the population seen so far is computed.</span>
 
 <span class="sd">    Parameters</span>
 <span class="sd">    ----------</span>
@@ -151,17 +205,16 @@
 <span class="sd">    Returns</span>
 <span class="sd">    -------</span>
 <span class="sd">    fractions : ndarray of shape (n_samples,)</span>
-<span class="sd">        Fraction of population from 0 to 1.</span>
+<span class="sd">        Fraction of population from 1/n to 1.</span>
 <span class="sd">    gains : ndarray of shape (n_samples,)</span>
 <span class="sd">        Cumulative gain at each fraction.</span>
 <span class="sd">    """</span>
-    <span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_sort_by_uplift</span><span class="p">(</span><span class="n">y_true</span><span class="p">,</span> <span class="n">w_true</span><span class="p">,</span> <span class="n">uplift_score</span><span class="p">)</span>
+    <span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">u_s</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_sort_by_uplift</span><span class="p">(</span><span class="n">y_true</span><span class="p">,</span> <span class="n">w_true</span><span class="p">,</span> <span class="n">uplift_score</span><span class="p">)</span>
     <span class="n">n</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">y_s</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">n</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">empty</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="nb">float</span><span class="p">)</span>
 
-    <span class="n">n_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">w_s</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
-    <span class="n">n_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">w_s</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
-    <span class="n">y_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">y_s</span> <span class="o">*</span> <span class="n">w_s</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
-    <span class="n">y_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">y_s</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">w_s</span><span class="p">))</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
+    <span class="n">n_treat</span><span class="p">,</span> <span class="n">n_control</span><span class="p">,</span> <span class="n">y_treat</span><span class="p">,</span> <span class="n">y_control</span> <span class="o">=</span> <span class="n">_tie_averaged_cumsums</span><span class="p">(</span><span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">u_s</span><span class="p">)</span>
 
     <span class="c1"># Avoid division by zero.</span>
     <span class="n">rate_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">divide</span><span class="p">(</span>
@@ -212,7 +265,10 @@
 <span class="sd">        AUUC value.</span>
 <span class="sd">    """</span>
     <span class="n">fracs</span><span class="p">,</span> <span class="n">gains</span> <span class="o">=</span> <span class="n">cumulative_gain_curve</span><span class="p">(</span><span class="n">y_true</span><span class="p">,</span> <span class="n">w_true</span><span class="p">,</span> <span class="n">uplift_score</span><span class="p">)</span>
-    <span class="n">area</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">trapezoid</span><span class="p">(</span><span class="n">gains</span><span class="p">,</span> <span class="n">fracs</span><span class="p">))</span>
+    <span class="c1"># Include the (0.0, 0.0) origin so the [0, 1/n] segment is integrated accurately.</span>
+    <span class="n">fracs_with_origin</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">concatenate</span><span class="p">([[</span><span class="mf">0.0</span><span class="p">],</span> <span class="n">fracs</span><span class="p">])</span>
+    <span class="n">gains_with_origin</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">concatenate</span><span class="p">([[</span><span class="mf">0.0</span><span class="p">],</span> <span class="n">gains</span><span class="p">])</span>
+    <span class="n">area</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">trapezoid</span><span class="p">(</span><span class="n">gains_with_origin</span><span class="p">,</span> <span class="n">fracs_with_origin</span><span class="p">))</span>
 
     <span class="k">if</span> <span class="n">normalize</span><span class="p">:</span>
         <span class="c1"># Random model area = 0.5 * overall_uplift</span>
@@ -263,13 +319,10 @@
 <span class="sd">    qini : ndarray of shape (n_samples + 1,)</span>
 <span class="sd">        Qini value at each fraction (starts at 0).</span>
 <span class="sd">    """</span>
-    <span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_sort_by_uplift</span><span class="p">(</span><span class="n">y_true</span><span class="p">,</span> <span class="n">w_true</span><span class="p">,</span> <span class="n">uplift_score</span><span class="p">)</span>
+    <span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">u_s</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">_sort_by_uplift</span><span class="p">(</span><span class="n">y_true</span><span class="p">,</span> <span class="n">w_true</span><span class="p">,</span> <span class="n">uplift_score</span><span class="p">)</span>
     <span class="n">n</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">y_s</span><span class="p">)</span>
 
-    <span class="n">n_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">w_s</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
-    <span class="n">n_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">w_s</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
-    <span class="n">y_treat</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">y_s</span> <span class="o">*</span> <span class="n">w_s</span><span class="p">)</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
-    <span class="n">y_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">cumsum</span><span class="p">(</span><span class="n">y_s</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">-</span> <span class="n">w_s</span><span class="p">))</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="nb">float</span><span class="p">)</span>
+    <span class="n">n_treat</span><span class="p">,</span> <span class="n">n_control</span><span class="p">,</span> <span class="n">y_treat</span><span class="p">,</span> <span class="n">y_control</span> <span class="o">=</span> <span class="n">_tie_averaged_cumsums</span><span class="p">(</span><span class="n">y_s</span><span class="p">,</span> <span class="n">w_s</span><span class="p">,</span> <span class="n">u_s</span><span class="p">)</span>
 
     <span class="c1"># Qini: Y_treat - Y_control * (N_treat / N_control)  (adjusted for group sizes)</span>
     <span class="n">adj_control</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">divide</span><span class="p">(</span>
@@ -281,7 +334,9 @@
     <span class="n">qini</span> <span class="o">=</span> <span class="n">y_treat</span> <span class="o">-</span> <span class="n">adj_control</span>
 
     <span class="c1"># Prepend origin</span>
-    <span class="n">fractions</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">concatenate</span><span class="p">([[</span><span class="mf">0.0</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">n</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="n">n</span><span class="p">])</span>
+    <span class="n">fractions</span> <span class="o">=</span> <span class="p">(</span>
+        <span class="n">np</span><span class="o">.</span><span class="n">concatenate</span><span class="p">([[</span><span class="mf">0.0</span><span class="p">],</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">n</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">/</span> <span class="n">n</span><span class="p">])</span> <span class="k">if</span> <span class="n">n</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="n">np</span><span class="o">.</span><span class="n">array</span><span class="p">([</span><span class="mf">0.0</span><span class="p">])</span>
+    <span class="p">)</span>
     <span class="n">qini</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">concatenate</span><span class="p">([[</span><span class="mf">0.0</span><span class="p">],</span> <span class="n">qini</span><span class="p">])</span>
 
     <span class="k">return</span> <span class="n">fractions</span><span class="p">,</span> <span class="n">qini</span></div>

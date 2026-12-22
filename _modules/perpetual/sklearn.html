@@ -5,7 +5,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>perpetual.sklearn &mdash; Perpetual 2.6.2 documentation</title>
+  <title>perpetual.sklearn &mdash; Perpetual 2.7.0 documentation</title>
       <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../_static/custom.css?v=9cdd1368" />
@@ -13,7 +13,7 @@
   
       <script src="../../_static/jquery.js?v=5d32c60e"></script>
       <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="../../_static/documentation_options.js?v=3db9c557"></script>
+      <script src="../../_static/documentation_options.js?v=dfec817d"></script>
       <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
       <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
       <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
@@ -55,7 +55,6 @@
 <li class="toctree-l1"><a class="reference internal" href="../../tutorials/index.html">Tutorials</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../architecture.html">Architecture</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../blog/index.html">Blog</a></li>
-<li class="toctree-l1"><a class="reference internal" href="../../case_studies.html">Blog &amp; Case Studies</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../parameters_tuning.html">Parameters Tuning</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../faq.html">Frequently Asked Questions</a></li>
 </ul>
@@ -101,10 +100,10 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">perpetual.booster</span><span class="w"> </span><span class="kn">import</span> <span class="n">PerpetualBooster</span>
 
 <span class="k">try</span><span class="p">:</span>
-    <span class="kn">from</span><span class="w"> </span><span class="nn">sklearn.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">ClassifierMixin</span><span class="p">,</span> <span class="n">RegressorMixin</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">sklearn.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseEstimator</span><span class="p">,</span> <span class="n">ClassifierMixin</span><span class="p">,</span> <span class="n">RegressorMixin</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">sklearn.metrics</span><span class="w"> </span><span class="kn">import</span> <span class="n">accuracy_score</span><span class="p">,</span> <span class="n">r2_score</span>
 <span class="k">except</span> <span class="ne">ImportError</span><span class="p">:</span>  <span class="c1"># scikit-learn is an optional dependency</span>
-    <span class="n">ClassifierMixin</span> <span class="o">=</span> <span class="n">RegressorMixin</span> <span class="o">=</span> <span class="nb">object</span>
+    <span class="n">BaseEstimator</span> <span class="o">=</span> <span class="n">ClassifierMixin</span> <span class="o">=</span> <span class="n">RegressorMixin</span> <span class="o">=</span> <span class="nb">object</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">accuracy_score</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">):</span>  <span class="c1"># type: ignore[misc]</span>
 <span class="w">        </span><span class="sd">"""Fail with an actionable message, `score` needs scikit-learn."""</span>
@@ -117,7 +116,7 @@
 
 <div class="viewcode-block" id="PerpetualClassifier">
 <a class="viewcode-back" href="../../api.html#perpetual.sklearn.PerpetualClassifier">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">PerpetualClassifier</span><span class="p">(</span><span class="n">PerpetualBooster</span><span class="p">,</span> <span class="n">ClassifierMixin</span><span class="p">):</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">PerpetualClassifier</span><span class="p">(</span><span class="n">PerpetualBooster</span><span class="p">,</span> <span class="n">ClassifierMixin</span><span class="p">,</span> <span class="n">BaseEstimator</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    A scikit-learn compatible classifier based on PerpetualBooster.</span>
 <span class="sd">    Uses 'LogLoss' as the default objective.</span>
@@ -296,7 +295,14 @@
         <span class="c1"># Check if objective is appropriate for classification if it's a string</span>
         <span class="k">if</span> <span class="p">(</span>
             <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">objective</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span>
-            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">objective</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">[</span><span class="s2">"LogLoss"</span><span class="p">]</span>
+            <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">objective</span>
+            <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span>
+                <span class="s2">"LogLoss"</span><span class="p">,</span>
+                <span class="s2">"BrierLoss"</span><span class="p">,</span>
+                <span class="s2">"HingeLoss"</span><span class="p">,</span>
+                <span class="s2">"CrossEntropyLoss"</span><span class="p">,</span>
+                <span class="s2">"CrossEntropyLambdaLoss"</span><span class="p">,</span>
+            <span class="p">)</span>
             <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">objective</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"Custom"</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
@@ -312,7 +318,7 @@
 
 <div class="viewcode-block" id="PerpetualRegressor">
 <a class="viewcode-back" href="../../api.html#perpetual.sklearn.PerpetualRegressor">[docs]</a>
-<span class="k">class</span><span class="w"> </span><span class="nc">PerpetualRegressor</span><span class="p">(</span><span class="n">PerpetualBooster</span><span class="p">,</span> <span class="n">RegressorMixin</span><span class="p">):</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">PerpetualRegressor</span><span class="p">(</span><span class="n">PerpetualBooster</span><span class="p">,</span> <span class="n">RegressorMixin</span><span class="p">,</span> <span class="n">BaseEstimator</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    A scikit-learn compatible regressor based on PerpetualBooster.</span>
 <span class="sd">    Uses 'SquaredLoss' as the default objective.</span>
@@ -469,12 +475,19 @@
         <span class="k">if</span> <span class="p">(</span>
             <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">objective</span><span class="p">,</span> <span class="nb">str</span><span class="p">)</span>
             <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">objective</span>
-            <span class="ow">not</span> <span class="ow">in</span> <span class="p">[</span>
+            <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span>
                 <span class="s2">"SquaredLoss"</span><span class="p">,</span>
                 <span class="s2">"QuantileLoss"</span><span class="p">,</span>
                 <span class="s2">"HuberLoss"</span><span class="p">,</span>
                 <span class="s2">"AdaptiveHuberLoss"</span><span class="p">,</span>
-            <span class="p">]</span>
+                <span class="s2">"FairLoss"</span><span class="p">,</span>
+                <span class="s2">"AbsoluteLoss"</span><span class="p">,</span>
+                <span class="s2">"SquaredLogLoss"</span><span class="p">,</span>
+                <span class="s2">"MapeLoss"</span><span class="p">,</span>
+                <span class="s2">"PoissonLoss"</span><span class="p">,</span>
+                <span class="s2">"GammaLoss"</span><span class="p">,</span>
+                <span class="s2">"TweedieLoss"</span><span class="p">,</span>
+            <span class="p">)</span>
             <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">objective</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"Custom"</span><span class="p">)</span>
         <span class="p">):</span>
             <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
@@ -512,7 +525,7 @@
 <div class="viewcode-block" id="PerpetualRanker">
 <a class="viewcode-back" href="../../api.html#perpetual.sklearn.PerpetualRanker">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">PerpetualRanker</span><span class="p">(</span>
-    <span class="n">PerpetualBooster</span><span class="p">,</span> <span class="n">RegressorMixin</span>
+    <span class="n">PerpetualBooster</span><span class="p">,</span> <span class="n">RegressorMixin</span><span class="p">,</span> <span class="n">BaseEstimator</span>
 <span class="p">):</span>  <span class="c1"># Ranking models sometimes inherit from RegressorMixin for compatibility</span>
 <span class="w">    </span><span class="sd">"""</span>
 <span class="sd">    A scikit-learn compatible ranker based on PerpetualBooster.</span>
