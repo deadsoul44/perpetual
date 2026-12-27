@@ -104,7 +104,7 @@ jobs:
           pytest --cov=perpetual --cov-report=xml tests
           cd ..
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           slug: ${{ github.repository }}
@@ -183,7 +183,7 @@ jobs:
           pytest --cov=perpetual --cov-report=xml tests
           cd ..
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           slug: ${{ github.repository }}
@@ -259,7 +259,7 @@ jobs:
           pytest --cov=perpetual --cov-report=xml tests
           cd ..
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           slug: ${{ github.repository }}
@@ -334,7 +334,7 @@ jobs:
           pytest --cov=perpetual --cov-report=xml tests
           cd ..
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           slug: ${{ github.repository }}
@@ -398,7 +398,7 @@ jobs:
       - name: Run coverage
         run: cargo tarpaulin --verbose --out Xml
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           slug: ${{ github.repository }}
@@ -540,7 +540,7 @@ jobs:
            Rscript -e "cov <- covr::package_coverage('package-r'); covr::to_cobertura(cov, filename = 'package-r/cobertura.xml')"
         shell: bash
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           use_oidc: true
           slug: ${{ github.repository }}
